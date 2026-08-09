@@ -121,6 +121,12 @@ def updateStats(arch : Arch, bias_read : bool) -> tuple[float, int]:
             latency = max(latency_read_drain, latency_fill_update)
             stall_cycles = latency - cc_per_all_tiles
             level.setLatency(latency_read_drain = latency_read_drain*level.temporal_iterations, latency_fill_update = latency_fill_update*level.temporal_iterations, cc_per_tile = cc_per_tile, stall_cycles = stall_cycles*level.temporal_iterations, ideal_bandwidth_read = ideal_bandwidth_read, ideal_bandwidth_update = ideal_bandwidth_update, ideal_bandwidth_fill = ideal_bandwidth_fill, ideal_bandwidth_drain = ideal_bandwidth_drain)
+            if level.rd_latency_per_float > 0:
+                level.latency_read_drain  += (level.getRead() / level.active_instances
+                                              * level.rd_latency_per_float)
+            if level.wr_latency_per_float > 0:
+                level.latency_fill_update += (level.getUpdate() / level.active_instances
+                                              * level.wr_latency_per_float)
             #Timeloop does this (loosing knowledge of true behaviour): cc_per_tile = cc_per_tile*level.factors.fullProduct()
             previous_fanout_pe_to_pe_warmup = 0
             cc_per_tile = latency

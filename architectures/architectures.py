@@ -277,6 +277,68 @@ arch_eyeriss_conv = Arch([
     )], coupling=conv_coupling_with_stride_and_batches, name="Eyeriss (conv)")
 
 
+# >>> ALVEO U55C <<<
+
+arch_alveo_u55c_conv = Arch([
+    MemLevel(
+        name = "DRAM",
+        dataflow_constraints = [],
+        size = 2**64-1,
+        value_access_energy = 128.0,      # HBM2e estimate (pJ)
+        read_bandwidth = 32,              # 32 HBM channels, full-duplex — 32 independent read operands/cycle
+        write_bandwidth = 32,             # 32 HBM channels, full-duplex — 32 independent write operands/cycle
+        factors_constraints = {},
+        bypasses = [],
+        rd_latency_per_float = 56.0,      # HBM2e read round-trip (microbenchmark: 55.87 cycles)
+        wr_latency_per_float = 28.0       # AXI write round-trip (microbenchmark: 28.00 cycles exact)
+    ),
+    FanoutLevel(
+        name = "SACols",
+        mesh = 96,
+        dims = ['Q', 'M'],
+        factors_constraints = {}
+    ),
+    FanoutLevel(
+        name = "SARows",
+        mesh = 94,
+        dims = ['S', 'C', 'M'],
+        factors_constraints = {}
+    ),
+    MemLevel(
+        name = "InRegister",
+        dataflow_constraints = ['S', 'R', 'Q', 'P', 'C', 'M'],
+        size = 12*2,
+        value_access_energy = 0.69,
+        bandwidth = 4,
+        factors_constraints = {'M': 1, 'C': 1, 'P': 1, 'Q': 1, 'R': 1, 'S': 1},
+        bypasses = ['w', 'out']
+    ),
+    MemLevel(
+        name = "WRegister",
+        dataflow_constraints = ['R', 'C', 'S', 'Q', 'P', 'M'],
+        size = 192*2,
+        value_access_energy = 1.97,
+        bandwidth = 4,
+        factors_constraints = {'M': 1, 'P': 1, 'Q': 1, 'S': 1},
+        bypasses = ['in', 'out']
+    ),
+    MemLevel(
+        name = "OutRegister",
+        dataflow_constraints = ['M', 'S', 'R', 'Q', 'P', 'C'],
+        size = 16*2,
+        value_access_energy = 1.34,
+        bandwidth = 4,
+        factors_constraints = {'C': 1, 'P': 1, 'Q': 1, 'R': 1, 'S': 1},
+        bypasses = ['in', 'w']
+    ),
+    ComputeLevel(
+        name = "Compute",
+        mesh = 1,
+        compute_energy = 0.21,
+        cycles = 1,
+    )], coupling=conv_coupling_with_stride_and_batches, name="Alveo U55C (conv)")
+
+
 # >>> SIMBA <<<
 
 # C -> K

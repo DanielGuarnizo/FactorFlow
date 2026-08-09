@@ -206,6 +206,8 @@ class MemLevel(Level):
     last_out_writes = 0
     latency_read_drain = 0
     latency_fill_update = 0
+    rd_latency_per_float = 0.0
+    wr_latency_per_float = 0.0
     cc_per_tile = 0
     stall_cycles = 0
     ideal_bandwidth_read = 0
@@ -214,7 +216,7 @@ class MemLevel(Level):
     ideal_bandwidth_drain = 0
     #bp_stationarity_solved_here: dict[bool] # tracks if this level’s loops are the ones dictating the dataflow for a bypassed operand going over it
 
-    def __init__(self, name : str, size : int, value_access_energy : Optional[float] = None, wordline_access_energy : Optional[float] = None, word_bits : Optional[int] = None, value_bits : Optional[int] = None, leakage_energy : float = 0, area : Optional[float] = None, bandwidth : Optional[float] = None, dataflow : Optional[list[str]] = None, factors : Optional[Factors] = None, tile_sizes : Optional[Shape] = None, factors_constraints : Optional[dict[str, int]] = None, dataflow_constraints : Optional[list[str]] = None, bypasses : Optional[list[str]] = None, multiple_buffering : int = 1, multiple_reuses : bool = True, read_value_access_energy : Optional[float] = None, write_value_access_energy : Optional[float] = None, read_wordline_access_energy : Optional[float] = None, write_wordline_access_energy : Optional[float] = None, read_bandwidth : Optional[float] = None, write_bandwidth : Optional[float] = None):
+    def __init__(self, name : str, size : int, value_access_energy : Optional[float] = None, wordline_access_energy : Optional[float] = None, word_bits : Optional[int] = None, value_bits : Optional[int] = None, leakage_energy : float = 0, area : Optional[float] = None, bandwidth : Optional[float] = None, dataflow : Optional[list[str]] = None, factors : Optional[Factors] = None, tile_sizes : Optional[Shape] = None, factors_constraints : Optional[dict[str, int]] = None, dataflow_constraints : Optional[list[str]] = None, bypasses : Optional[list[str]] = None, multiple_buffering : int = 1, multiple_reuses : bool = True, read_value_access_energy : Optional[float] = None, write_value_access_energy : Optional[float] = None, read_wordline_access_energy : Optional[float] = None, write_wordline_access_energy : Optional[float] = None, read_bandwidth : Optional[float] = None, write_bandwidth : Optional[float] = None, rd_latency_per_float : float = 0.0, wr_latency_per_float : float = 0.0):
         self.name = name
         self.dataflow = dataflow
         self.size = size
@@ -231,6 +233,8 @@ class MemLevel(Level):
         self._bandwidth = bandwidth
         self.read_bandwidth = read_bandwidth
         self.write_bandwidth = write_bandwidth
+        self.rd_latency_per_float = rd_latency_per_float
+        self.wr_latency_per_float = wr_latency_per_float
         self.factors = factors
         self.tile_sizes = tile_sizes
         self.factors_constraints = factors_constraints if factors_constraints else {}
