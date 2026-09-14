@@ -289,8 +289,16 @@ arch_alveo_u55c_conv = Arch([
         write_bandwidth = 32,             # 32 HBM channels, full-duplex — 32 independent write operands/cycle
         factors_constraints = {},
         bypasses = [],
-        rd_latency_per_float = 56.0,      # HBM2e read round-trip (microbenchmark: 55.87 cycles)
-        wr_latency_per_float = 28.0       # AXI write round-trip (microbenchmark: 28.00 cycles exact)
+        # Measured round-trips (HACC/microbenchmarks): read 55.87 cc, write 28.00 cc.
+        # Deliberately NOT applied here. model.py adds these as getRead() * latency, i.e.
+        # a full round-trip charged serially for EVERY word, with no pipelining or overlap
+        # (660,480 reads * 56 = 36,986,880 cc of the 37,024,512 cc FF reported for ex12_u55c).
+        # The microbenchmark measures *sequential dependent* transactions; the generated
+        # kernel issues *independent* bulk loads across 16 AXI ports, which Bambu pipelines,
+        # so throughput is bandwidth-bound — already modelled by read/write_bandwidth above.
+        # Restore these only if the generated access pattern becomes dependent/streaming.
+        rd_latency_per_float = 0.0,
+        wr_latency_per_float = 0.0
     ),
     FanoutLevel(
         name = "SACols",
