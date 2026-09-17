@@ -285,30 +285,117 @@ arch_alveo_u55c_conv = Arch([
         dataflow_constraints = [],
         size = 2**64-1,
         value_access_energy = 128.0,      # HBM2e estimate (pJ)
-        read_bandwidth = 32,              # 32 HBM channels, full-duplex — 32 independent read operands/cycle
-        write_bandwidth = 32,             # 32 HBM channels, full-duplex — 32 independent write operands/cycle
+        # UNITS: operands/clock-cycle (FactorFlow/levels.py:135-136), NOT ports.
+        # The previous value of 32 was set as "32 HBM channels" -- a category
+        # error: it conflated a port count with a throughput.
+        #
+        # Derived from the AXI interface this accelerator actually instantiates
+        # (src/codegen/conv/port_spec.py: axi_bundles = 8, 512-bit cache line):
+        #     read : 8 bundles x 16 floats/line / 8.5 cc per line = 15.06 op/cc
+        #     write: 8 bundles x 16 floats/line /  28 cc per line =  4.57 op/cc
+        # The per-line cycle costs are the real kernel's own hardware counters
+        # (src/bambu_calibration.json:52-61), not the microbenchmark's 55.87 --
+        # that one ran with no cache, a 32-bit master and ONE outstanding
+        # transaction, so it measured a regime this kernel never enters.
+        #
+        # WHY THIS SLOT AND NOT rd_latency_per_float: model.py:118 computes
+        # `accesses / bandwidth`, so 1/bandwidth IS cycles-per-operand -- exactly
+        # what rd_busy/rd_txn measures. Putting the same measurement in
+        # rd_latency_per_float as well (model.py:123-128 adds it ON TOP) would
+        # charge it twice. Hence the latency terms stay 0.0 below.
+        #
+        # KEEP IN SYNC with port_spec.py's axi_bundles: this is a property of
+        # the interface we build, so changing the bundle count changes this.
+        # PROVISIONAL: the 8.5/28 figures predate the 512-bit cache; re-measure
+        # with --hw-profile once a u55c kernel runs on the board.
+        read_bandwidth = 15.06,
+        write_bandwidth = 4.57,
         factors_constraints = {},
         bypasses = [],
-        # Measured round-trips (HACC/microbenchmarks): read 55.87 cc, write 28.00 cc.
-        # Deliberately NOT applied here. model.py adds these as getRead() * latency, i.e.
-        # a full round-trip charged serially for EVERY word, with no pipelining or overlap
-        # (660,480 reads * 56 = 36,986,880 cc of the 37,024,512 cc FF reported for ex12_u55c).
-        # The microbenchmark measures *sequential dependent* transactions; the generated
-        # kernel issues *independent* bulk loads across 16 AXI ports, which Bambu pipelines,
-        # so throughput is bandwidth-bound — already modelled by read/write_bandwidth above.
-        # Restore these only if the generated access pattern becomes dependent/streaming.
+        # DELIBERATELY 0.0 -- the memory cost is modelled in read/write_bandwidth
+        # above, and putting it here as well would charge it TWICE.
+        #
+        # model.py:123-128 adds `getRead()/active_instances * rd_latency_per_float`
+        # ON TOP of the already-computed bandwidth-bound latency, with no overlap
+        # term. For DRAM active_instances is 1, so any nonzero value charges a
+        # full round-trip serially for every single word. With the old 56.0 that
+        # was 660,480 x 56 = 36,986,880 cc of the 37,024,512 cc FF reported for
+        # ex12_u55c -- the latency term WAS the whole prediction.
+        #
+        # The measurement itself is real but belongs in bandwidth: rd_busy/rd_txn
+        # counts cycles the channel is OCCUPIED, i.e. inverse throughput, which is
+        # exactly 1/bandwidth. It is one quantity, not two costs.
+        #
+        # Corrections to what this comment used to claim: the kernel drives
+        # 8 AXI bundles, not 16 (port_spec.py: axi_bundles = 8); and Bambu does
+        # NOT pipeline them -- each bundle's cache read channel is a strictly
+        # 1-outstanding FSM with arlen=0 (PandA-bambu NC_CACHE_IPs.xml:411-418).
+        # The amortisation comes from 16 floats per cache line x 8 bundles.
+        #
+        # Restore a nonzero value ONLY if the access pattern becomes dependent
+        # (pointer-chasing), where latency genuinely cannot overlap with itself.
         rd_latency_per_float = 0.0,
         wr_latency_per_float = 0.0
     ),
+    # ---- On-chip buffer. Named BRAM after the actual U55C component. --------
+    # This level was MISSING, and its absence was the root cause of the board
+    # routing failures. The code generator staged whole tensors on-chip
+    # (gb_weight 147 KB + gb_input 861 KB for ex12_u55c) because no level told
+    # it a tile size. Post-place congestion analysis found RAMB at 100% inside
+    # the kernel's own windows while the device sat 84% empty.
+    #
+    # Declaring it lets FactorFlow TILE into it, and therefore BOUND it.
+    #
+    # size (FF units: number-of-operands, levels.py:117):
+    #     2016 BRAM tiles x 36,864 bits / 32 bits = 2,322,432 operands (9.29 MB)
+    #     x 75% usable -> 1,741,824, reserving a quarter for the AXI adapters,
+    #     the #pragma HLS cache lines, and control FIFOs, which also consume BRAM.
+    # bandwidth: BRAM is dual-ported; 1512 usable tiles x 2 ports = 3024 op/cc
+    #     when fully banked. That is the DEVICE capability. Our Bambu flow
+    #     currently gets far less (--channels-number ports, default 2) -- that
+    #     gap is a toolchain limitation and is tracked outside this model.
+    # bypasses: none. Unlike Eyeriss (which bypasses 'w' here), we have ~9 MB
+    #     and stage all three operands.
+    # value_access_energy: PLACEHOLDER, carried over from the Eyeriss 65nm SRAM
+    #     figure. No Accelergy model exists for U55C BRAM, so ENERGY AND EDP
+    #     FROM THIS ARCHITECTURE ARE NOT TRUSTWORTHY -- rank on latency only
+    #     until this is characterised.
+    MemLevel(
+        name = "BRAM",
+        dataflow_constraints = [],
+        size = 1741824,
+        value_access_energy = 2.02,
+        read_bandwidth = 1512,
+        write_bandwidth = 1512,
+        factors_constraints = {},
+        bypasses = []
+    ),
+    # ---- PE mesh, bounded by the DSP budget --------------------------------
+    # 64 x 64 = 4096 PEs. The previous 96 x 94 = 9024 took the raw DSP48E2
+    # count as the PE count, but a float32 multiply consumes TWO DSP48E2 --
+    # measured 2.00 exactly, 7/7 across two workloads and five channel settings
+    # (kernel-scoped ulp_panda_*_utilization_synth.rpt vs RTL instance counts).
+    # So the true ceiling is 9024/2 = 4512 multipliers, and the old value was
+    # 2x optimistic on its own terms.
+    #
+    # 4096 is the largest power-of-two product under 4512. Chosen over an exact
+    # 96 x 47 because FF enforces factors.fullProduct() <= mesh per level
+    # (levels.py:940), and a prime mesh of 47 would reject perfectly good shapes
+    # for purely arithmetic reasons (e.g. SARows S:3 x C:16 = 48 > 47).
+    #
+    # This is a DEVICE property. What our current Bambu + Vivado flow can
+    # actually route is much smaller (96 PEs routed, 168 failed), but that is a
+    # toolchain limitation and must NOT be encoded here -- FactorFlow's job is
+    # to describe the hardware truthfully.
     FanoutLevel(
         name = "SACols",
-        mesh = 96,
+        mesh = 64,
         dims = ['Q', 'M'],
         factors_constraints = {}
     ),
     FanoutLevel(
         name = "SARows",
-        mesh = 94,
+        mesh = 64,
         dims = ['S', 'C', 'M'],
         factors_constraints = {}
     ),
