@@ -346,10 +346,35 @@ arch_alveo_u55c_conv = Arch([
     #
     # Declaring it lets FactorFlow TILE into it, and therefore BOUND it.
     #
-    # size (FF units: number-of-operands, levels.py:117):
-    #     2016 BRAM tiles x 36,864 bits / 32 bits = 2,322,432 operands (9.29 MB)
-    #     x 75% usable -> 1,741,824, reserving a quarter for the AXI adapters,
-    #     the #pragma HLS cache lines, and control FIFOs, which also consume BRAM.
+    # size (FF units: number-of-operands, levels.py:117) = 54,432 operands
+    #     = 218 KB = ~18 BRAM tiles of the 2016 the device has (2%).
+    #
+    # NOT the device maximum, deliberately. Characterised by sweeping the
+    # declared size and measuring what FF does with it (ex12_u55c, M64 P56 Q56
+    # C64 R3 S3). "acc span" is the partial-sum storage FF's loop order forces,
+    # i.e. the outputs live across the outermost reduction loop:
+    #
+    #   declared   %dev   acc span   on-chip   tiles   DRAM In_R   FF latency
+    #   2,322,432  100%    200,704   214,528     186     215,296    4.392e+04
+    #     435,456   19%    200,704   214,528     186     215,296    4.392e+04
+    #     217,728    9%     50,176    62,848      55     215,296    4.392e+04
+    #     108,864    5%     28,672    42,496      37     215,296    4.392e+04
+    #      54,432    2%      7,168    20,992      18     237,568    4.392e+04  <- chosen
+    #      27,216    1%      2,048     9,728       8     519,680    4.392e+04
+    #      13,608    1%    200,704   213,184     185     623,616    1.318e+05  <- CLIFF
+    #       3,402    0%    200,704   202,880     176   3,612,672    3.953e+05
+    #
+    # Two facts drive the choice. Storage falls 186 -> 8 tiles with ZERO change
+    # in FF's predicted latency, so the whole upper range is capacity FF spends
+    # without benefit. And below 27,216 there is a CLIFF: FF abandons buffering,
+    # the accumulator blows back to 200,704, output traffic triples and latency
+    # jumps 3x. 54,432 is the largest reduction that costs nothing in latency,
+    # pays only 10% extra input traffic, and sits 4x above the cliff -- margin
+    # matters because the mapping flips discontinuously there.
+    #
+    # Raise this only with evidence that the board can hold more: the design
+    # that congested used 445 BRAM tiles (22%) with RAMB at 100% inside the
+    # kernel's own windows.
     # bandwidth: BRAM is dual-ported; 1512 usable tiles x 2 ports = 3024 op/cc
     #     when fully banked. That is the DEVICE capability. Our Bambu flow
     #     currently gets far less (--channels-number ports, default 2) -- that
@@ -363,7 +388,7 @@ arch_alveo_u55c_conv = Arch([
     MemLevel(
         name = "BRAM",
         dataflow_constraints = [],
-        size = 1741824,
+        size = 54432,
         value_access_energy = 2.02,
         read_bandwidth = 1512,
         write_bandwidth = 1512,
