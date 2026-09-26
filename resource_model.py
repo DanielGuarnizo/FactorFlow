@@ -157,3 +157,47 @@ def feasibility_penalty(arch, on_chip_operands: int = 0,
     u = est.utilisation(device)
     worst = max(u[k] / DEFAULT_HEADROOM[k] for k in u if k in DEFAULT_HEADROOM)
     return 1.0 / (worst ** 4)      # quartic: 2x over budget -> 1/16 the score
+
+
+# --------------------------------------------------------------------------
+# Systolic mesh fill
+# --------------------------------------------------------------------------
+# The II=1 PE issues one MAC per cycle with ZERO stalls (BOTTLENECK_LOG #40),
+# so a mesh pass costs its steps plus the time for the wavefront to reach the
+# far corner. Instrumentation, 16x16, LAT=19:
+#
+#     pe_0_0   fire=512 stall=0 starved=19
+#     pe_15_0  fire=512 stall=0 starved=304     ~ 16 hops x 19
+#
+# Two measured passes pin the line exactly: 512 steps -> 1,160 cycles and
+# 2,048 -> 2,696. The slope is 1.000 cycles/step (II=1 confirmed a second way)
+# and the intercept is 648 cycles, against (16+16)*19 + 16 = 624 predicted
+# here -- 4% low, the remainder being reset and drain.
+#
+# This matters for MAPPING, not just for reporting: at 512 steps the mesh runs
+# at 44% of its ceiling and at 2,048 it runs at 76%. A mapper that ignores fill
+# will happily choose a tiling with a short innermost stream and lose half the
+# machine. Charging for it makes FactorFlow prefer long inner streams.
+MESH_PE_LATENCY = 19   # floating_point FMA core, Full_Usage / Rate=1
+
+
+def mesh_fill_cycles(rows: int, cols: int, lat: int = MESH_PE_LATENCY,
+                     weight_load: int = 0) -> int:
+    """Cycles before the far corner of a rows x cols mesh is issuing MACs.
+
+    The wavefront crosses rows hops south and cols hops east, each costing the
+    PE's pipeline latency, after the column's weights have loaded serially.
+    """
+    return (rows + cols) * lat + (weight_load or rows)
+
+
+def mesh_pass_cycles(steps: int, rows: int, cols: int,
+                     lat: int = MESH_PE_LATENCY) -> int:
+    """Total cycles for one mesh pass of `steps` steps, fill included."""
+    return steps + mesh_fill_cycles(rows, cols, lat)
+
+
+def mesh_efficiency(steps: int, rows: int, cols: int,
+                    lat: int = MESH_PE_LATENCY) -> float:
+    """Fraction of the rows*cols MACs/cycle ceiling this pass actually reaches."""
+    return steps / mesh_pass_cycles(steps, rows, cols, lat)
