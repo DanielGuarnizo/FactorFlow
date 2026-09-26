@@ -135,7 +135,7 @@ if __name__ == "__main__":
 
     options = parse_options()
     
-    supported_archs = {"gemmini": arch_gemmini, "eyeriss": arch_eyeriss, "simba": arch_simba, "tpu": arch_tpu, "gemmini-conv": arch_gemmini_conv, "eyeriss-conv": arch_eyeriss_conv, "alveo-u55c-conv": arch_alveo_u55c_conv, "simba-conv": arch_simba_conv, "tpu-conv": arch_tpu_conv}
+    supported_archs = {"gemmini": arch_gemmini, "eyeriss": arch_eyeriss, "simba": arch_simba, "tpu": arch_tpu, "gemmini-conv": arch_gemmini_conv, "eyeriss-conv": arch_eyeriss_conv, "alveo-u55c-conv": arch_alveo_u55c_conv, "alveo-u55c-routable-conv": arch_alveo_u55c_conv_routable, "simba-conv": arch_simba_conv, "tpu-conv": arch_tpu_conv}
     if options["accelergy-data"]:
         from architectures.architectures_hw_data import *
         supported_archs_accelergy = {"gemmini": get_arch_gemmini_hw_data, "eyeriss": get_arch_eyeriss_hw_data, "simba": get_arch_simba_hw_data, "tpu": get_arch_tpu_hw_data}

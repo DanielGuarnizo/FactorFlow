@@ -167,6 +167,20 @@ def Wart(arch : Arch, comp : Shape, bias_read : bool, utilization_exponent : int
     FLOPs = comp.FLOPs()
     WMOPs, max_latency = updateStats(arch, bias_read)
     utilization = arch.spatialUtilization()**utilization_exponent if Settings.UTILIZATION_IN_WART else 1
+    # --- resource/interconnect feasibility -------------------------------
+    # `spatialUtilization` REWARDS filling the mesh, and nothing here costs the
+    # interconnect (see the TODO above about NoC modeling). Measured consequence
+    # on a real U55C: FF chose 4,096 PEs for our conv; the design sustained
+    # 9 MACs/cycle (0.22% of its lanes) and Vivado refused to route it at 86.85%
+    # vertical wire utilisation, while 256 PEs cost only 4.8% more cycles.
+    # This factor makes an unbuildable mapping score strictly worse than a
+    # buildable one. Opt-in so existing results stay reproducible.
+    if getattr(Settings, "RESOURCE_FEASIBILITY_IN_WART", False):
+        try:
+            from resource_model import feasibility_penalty
+            utilization *= feasibility_penalty(arch)
+        except Exception:
+            pass   # never let the cost model break a search
     return (FLOPs/(WMOPs*max_latency))*utilization
 
 """

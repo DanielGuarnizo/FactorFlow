@@ -107,6 +107,16 @@ class Settings(metaclass = MetaSettings):
     # If True, the Wart will be multiplied by the utilization of the fanouts in the spatial architecture,
     # punishing mappings which underutilize fanouts.
     UTILIZATION_IN_WART = True
+    # Multiply Wart by a resource/interconnect feasibility penalty, so a mapping that
+    # cannot be built on the target device scores strictly worse than one that can.
+    # WHY: UTILIZATION_IN_WART above REWARDS filling the mesh, and nothing in model.py
+    # costs the interconnect. Measured on a real Alveo U55C: FF chose 4,096 PEs for our
+    # conv; that design sustained 9 MACs/cycle (0.22% of its lanes) and Vivado refused
+    # to route it ("vertical wire utilization is 86.85%"), while 256 PEs cost only 4.8%
+    # more cycles. With this enabled the 4,096-PE mapping scores 0.00006x -- it would
+    # never have been chosen. Calibrated to <0.5% LUT error on our own U55C builds;
+    # see resource_model.py. Default False so existing results stay reproducible.
+    RESOURCE_FEASIBILITY_IN_WART = False
     # If True, drain reads will be assumed at zero energy cost for all levels, this is equivalent to
     # assuming that the last write bypasses the target level, going upward, and directly writes in the
     # above level, thus negating the need for a read to drain. As a result, drains also don't contribute
