@@ -163,6 +163,9 @@ Weighted Arithmetic Intensity (WART)
 It is equivalent to FLOPs/EDPoU, where EDPoU = (Energy * Latency) / Utilization
 => Maximizing the WART minimizes the EDPoU.
 """
+_REPORTED_INFEASIBLE = []
+
+
 def Wart(arch : Arch, comp : Shape, bias_read : bool, utilization_exponent : int = 1) -> float:
     FLOPs = comp.FLOPs()
     WMOPs, max_latency = updateStats(arch, bias_read)
@@ -175,12 +178,21 @@ def Wart(arch : Arch, comp : Shape, bias_read : bool, utilization_exponent : int
     # vertical wire utilisation, while 256 PEs cost only 4.8% more cycles.
     # This factor makes an unbuildable mapping score strictly worse than a
     # buildable one. Opt-in so existing results stay reproducible.
-    if getattr(Settings, "RESOURCE_FEASIBILITY_IN_WART", False):
-        try:
-            from resource_model import feasibility_penalty
-            utilization *= feasibility_penalty(arch)
-        except Exception:
-            pass   # never let the cost model break a search
+    if getattr(Settings, "RESOURCE_FEASIBILITY_IN_WART", True):
+        # NOT wrapped in try/except any more. A cost model that can vanish
+        # silently is worse than none, because the search still reports
+        # success -- and that is how a 4,096-lane mapping survived for months.
+        from resource_model import feasibility_penalty, violations
+        pen = feasibility_penalty(arch)
+        if pen == 0.0 and not _REPORTED_INFEASIBLE:
+            # Say it once, loudly, with the binding resource named.
+            _REPORTED_INFEASIBLE.append(True)
+            print("[resource_model] THIS ARCHITECTURE CANNOT BE BUILT on the "
+                  "target device; every mapping in it scores 0.\n"
+                  + "\n".join(f"[resource_model]   {v}" for v in violations(arch))
+                  + "\n[resource_model] Choose a mesh with "
+                    "`python -m codegen.plan` instead of by hand.")
+        utilization *= pen
     return (FLOPs/(WMOPs*max_latency))*utilization
 
 """

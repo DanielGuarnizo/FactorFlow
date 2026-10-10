@@ -54,31 +54,54 @@ from __future__ import annotations
 from typing import Optional
 import math
 
-# --- Device budgets -------------------------------------------------------
-# Alveo U55C, from the Vivado platform report for xcu55c-fsvh2892-2L-e.
-# The usable fraction is NOT 100%: the Vitis shell (HBM controllers, XDMA, AXI
-# interconnect) is already placed, and our own measurement showed the design
-# total exceeds the kernel by ~90k LUTs.
-U55C = {
-    "LUT":   1_303_680,
-    "FF":    2_607_360,
-    "BRAM":      2_016,   # RAMB36 tiles
-    "DSP":       9_024,
-    "URAM":        960,
-}
+# --- THE SINGLE SOURCE OF TRUTH ------------------------------------------
+# This module used to carry its own copy of the device budgets and per-PE
+# costs. Measured against the routed 192-PE design (BOTTLENECK_LOG #128) that
+# copy was 0.50x on LUT, 0.46x on DSP, 0.29x on registers and 0 on BRAM, and
+# its 60% LUT headroom against our measured 30% routability line meant it
+# would authorise 1,131 PEs where measurement authorises 196. Two models of
+# one device, disagreeing by 2-3x, and FF consulted the one with less evidence.
+#
+# So the numbers now come from `src/codegen/feasibility.py`, which is versioned
+# with the routed designs that calibrate it and flags every constant's
+# provenance. This module keeps only what feasibility.py does NOT have: the
+# interconnect SHAPE (`pe_to_pe` broadcast vs systolic) and the mesh-fill model.
+import os, sys
+_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+try:
+    from codegen import feasibility as _F
+except ImportError as e:        # deliberately NOT swallowed -- see note below
+    raise ImportError(
+        "FactorFlow's resource model requires src/codegen/feasibility.py "
+        f"(looked in {_SRC}). A resource model that silently disappears is "
+        "worse than none: the search still reports success. Fix the path."
+    ) from e
 
-# Fraction of each resource a kernel may use before routing becomes unreliable.
-# LUT is capped well below 1.0 on evidence: our broadcast design was refused at
-# only 41.6% device LUT because the failure was WIRES, not cells. Wire demand
-# tracks local density, so a global cell budget must be conservative.
-DEFAULT_HEADROOM = {"LUT": 0.60, "FF": 0.60, "BRAM": 0.70, "DSP": 0.80, "URAM": 0.80}
+U55C = {"LUT": _F.DEVICE["lut"], "FF": _F.DEVICE["ff"],
+        "BRAM": _F.DEVICE["bram"], "DSP": _F.DEVICE["dsp"],
+        "URAM": _F.DEVICE["uram"]}
 
-# --- Per-PE costs, measured (see module docstring) ------------------------
-LUT_PER_PE_SYSTOLIC  = 691     # structural mesh, neighbour-only wiring
-LUT_PER_PE_BROADCAST = 2_120   # HLS flat unroll, global crossbar
-DSP_PER_FP32_MUL     = 2
-FF_PER_PE_SYSTOLIC   = 486     # 124,256 / 256, measured
+# Headroom. LUT is the measured routability line (0.30), not a guess: designs
+# at or above ~35% device LUT failed on WIRES, below ~17% succeeded. The others
+# are raw capacity -- no design here has ever failed on them, and inventing a
+# ceiling would be a guess dressed as a measurement.
+DEFAULT_HEADROOM = {"LUT": _F.ROUTABLE_LUT_FRACTION, "FF": 1.0,
+                    "BRAM": 1.0, "DSP": 1.0, "URAM": 1.0}
 
+# Per-PE costs, from the refitted calibration (two routed designs, 96 and 192
+# PEs, current generator generation).
+LUT_PER_PE_SYSTOLIC = _F.CALIB["lut_per_pe"]       # 833.9
+FF_PER_PE_SYSTOLIC  = _F.CALIB["ff_per_pe"]        # 1,672
+DSP_PER_PE          = _F.CALIB["dsp_per_pe"]       # 4.24
+
+# The broadcast figure stays local: it is the only measurement of the OTHER
+# interconnect shape, and feasibility.py models the systolic generator only.
+#   broadcast (HLS, 256 PE) : 542,712 LUT = 2,120 LUT/PE, NOT routable
+#   systolic  (structural)  : 177,026 LUT =   691 LUT/PE, routable
+# 691 is the OOC mesh-only figure; in-shell with feeder+drain it is 833.9.
+LUT_PER_PE_BROADCAST = 2_120
 
 class ResourceEstimate:
     """Resource cost of a mapping, plus whether it is believed buildable."""
@@ -107,56 +130,130 @@ class ResourceEstimate:
                 f"({u['BRAM']*100:.1f}%), DSP {self.dsp} ({u['DSP']*100:.1f}%)")
 
 
+def spatial_shape(arch):
+    """(n_pe, rows, cols, all_pe_to_pe) for the arch's CURRENT mapping.
+
+    `cols` is the spatial level carrying the output channel M -- that is the
+    one the drain instantiates an accumulator per, so it is what the BRAM cost
+    depends on. `rows` is everything else spatial (the reduction). This mirrors
+    the hardware: rows must divide C*R*S and cols must divide M (#75).
+    """
+    n_pe, rows, cols, all_pe_to_pe, any_spatial = 1, 1, 1, True, False
+    for level in arch:
+        if hasattr(level, "mesh") and hasattr(level, "factors") and hasattr(level, "dims"):
+            f = max(1, level.factors.fullProduct())
+            if f > 1 or getattr(level, "mesh", 1) > 1:
+                any_spatial = True
+                n_pe *= f
+                # Prefer the level's NAME: our generated archs name them
+                # SACols (M) and SARows (reduction), which is unambiguous.
+                # Fall back to dims for hand-written archs, where BOTH fanout
+                # levels may list M and the split is then a guess -- so say so
+                # via `cols_ambiguous` rather than silently pick.
+                nm = (level.name or "").lower()
+                if "col" in nm:
+                    cols *= f
+                elif "row" in nm:
+                    rows *= f
+                elif "M" in (level.dims or []):
+                    cols *= f
+                else:
+                    rows *= f
+                if not getattr(level, "pe_to_pe", False):
+                    all_pe_to_pe = False
+    return n_pe, rows, cols, (any_spatial and all_pe_to_pe)
+
+
+def output_tile_positions(arch) -> int:
+    """n_pos: output positions the drain accumulates on-chip, = prod(P)*prod(Q).
+
+    The drain holds one accumulator of this depth per column, double-buffered
+    (#120), so this is what sets the BRAM bill. Taken over ALL levels because
+    the accelerator accumulates the whole output tile it is given.
+    """
+    n = 1
+    for level in arch:
+        f = getattr(level, "factors", None)
+        if f is None:
+            continue
+        for d in ("P", "Q"):
+            try:
+                n *= max(1, f.dimProduct(d))
+            except Exception:
+                pass
+    return max(1, n)
+
+
 def estimate(arch, on_chip_operands: int = 0) -> ResourceEstimate:
     """Estimate resources for an Arch's current mapping.
 
-    `systolic` is taken from whether EVERY spatial level declares `pe_to_pe`.
-    That flag currently only adds a pipeline-warmup term in `model.py`; here it
-    selects the interconnect COST MODEL, which is what actually distinguishes a
-    buildable design from an unbuildable one.
+    `systolic` is taken from whether EVERY spatial level declares `pe_to_pe`;
+    it selects the interconnect COST MODEL, which is what actually separates a
+    buildable design from an unbuildable one (the 4,096-lane broadcast design
+    was refused on wires at only 41.6% device LUT).
     """
-    n_pe, all_pe_to_pe, any_spatial = 1, True, False
-    for level in arch:
-        if hasattr(level, "mesh") and hasattr(level, "factors") and hasattr(level, "dims"):
-            f = level.factors.fullProduct()
-            if f > 1 or getattr(level, "mesh", 1) > 1:
-                any_spatial = True
-                n_pe *= max(1, f)
-                if not getattr(level, "pe_to_pe", False):
-                    all_pe_to_pe = False
-    systolic = any_spatial and all_pe_to_pe
+    n_pe, rows, cols, systolic = spatial_shape(arch)
+    n_pos = output_tile_positions(arch)
 
-    lut_per_pe = LUT_PER_PE_SYSTOLIC if systolic else LUT_PER_PE_BROADCAST
-    lut = n_pe * lut_per_pe
-    if not systolic:
-        # Crossbar penalty: a broadcast fanout must select among all lanes, so
-        # mux depth grows with the lane count. Measured shape: mux signals went
-        # 233,670 -> 1,493,843 (6.4x) for 256 -> 4096 PE (16x), i.e. ~sqrt-ish
-        # super-linear growth on top of the per-PE term.
+    if systolic:
+        # The calibrated in-shell model: fixed feeder/drain/glue plus per-PE.
+        lut = _F.CALIB["lut_fixed"] + _F.CALIB["lut_per_pe"] * n_pe
+    else:
+        # Broadcast: per-PE cost is 3x and a crossbar grows super-linearly on
+        # top. Measured shape: mux signals 233,670 -> 1,493,843 (6.4x) for
+        # 256 -> 4,096 PE (16x).
+        lut = _F.CALIB["lut_fixed"] + LUT_PER_PE_BROADCAST * n_pe
         lut += int(n_pe * math.sqrt(max(1, n_pe)) * 0.5)
-    ff  = n_pe * FF_PER_PE_SYSTOLIC
-    dsp = n_pe * DSP_PER_FP32_MUL
-    # On-chip operands -> RAMB36 tiles (36 Kb = 1024 float32 each).
-    bram = math.ceil(on_chip_operands / 1024) if on_chip_operands else 0
-    return ResourceEstimate(lut, ff, bram, dsp, n_pe, systolic)
+    ff   = _F.CALIB["ff_fixed"] + _F.CALIB["ff_per_pe"] * n_pe
+    dsp  = _F.CALIB["dsp_fixed"] + _F.CALIB["dsp_per_pe"] * n_pe
+    # On-chip memory, from the arrays the generator actually emits. Any extra
+    # operands a caller knows about (a weight mirror, say) are charged at the
+    # same measured replication.
+    bram = _F.drain_bram_tiles(cols, n_pos)
+    if on_chip_operands:
+        bram += math.ceil(on_chip_operands / _F.WORDS_PER_RAMB36_ROW) * _F.ACC_PORT_REPLICATION
+    return ResourceEstimate(int(lut), int(ff), int(round(bram)), int(dsp), n_pe, systolic)
+
+
+# A mapping that cannot be built must be UNSELECTABLE, not merely unattractive.
+# The old quartic penalty still returned an infeasible mapping as "best" when
+# nothing feasible scored higher, and nothing in the output said so. Set this
+# True only to reproduce pre-2026-10-10 results.
+SOFT_PENALTY = False
 
 
 def feasibility_penalty(arch, on_chip_operands: int = 0,
-                        device: dict = U55C) -> float:
-    """Multiplier for Wart: 1.0 if buildable, decaying toward 0 if not.
+                        device: dict = None) -> float:
+    """Wart multiplier: 1.0 if buildable, 0.0 if not (or a steep decay if SOFT).
 
-    A hard reject would make the search space discontinuous and strand the
-    optimiser; a steep penalty keeps gradients while making infeasible mappings
-    strictly worse than feasible ones. This is the term whose absence let FF
-    choose 4,096 lanes that could not be wired.
+    The platform's share of the device is added here, not in the estimate, so
+    the estimate stays a statement about OUR kernel.
     """
+    device = device or U55C
     est = estimate(arch, on_chip_operands)
-    viol = est.over_budget(device)
-    if not viol:
+    u = {"LUT": (est.lut + _F.PLATFORM_LUT) / device["LUT"],
+         "FF":  (est.ff + _F.PLATFORM_FF) / device["FF"],
+         "BRAM": est.bram / device["BRAM"],
+         "DSP":  est.dsp / device["DSP"]}
+    worst = max(u[k] / DEFAULT_HEADROOM[k] for k in u)
+    if worst <= 1.0:
         return 1.0
-    u = est.utilisation(device)
-    worst = max(u[k] / DEFAULT_HEADROOM[k] for k in u if k in DEFAULT_HEADROOM)
-    return 1.0 / (worst ** 4)      # quartic: 2x over budget -> 1/16 the score
+    return 1.0 / (worst ** 4) if SOFT_PENALTY else 0.0
+
+
+def violations(arch, on_chip_operands: int = 0, device: dict = None) -> list:
+    """Human-readable reasons an arch's current mapping cannot be built."""
+    device = device or U55C
+    est = estimate(arch, on_chip_operands)
+    need = {"LUT": est.lut + _F.PLATFORM_LUT, "FF": est.ff + _F.PLATFORM_FF,
+            "BRAM": est.bram, "DSP": est.dsp}
+    out = []
+    for k, v in need.items():
+        cap = device[k] * DEFAULT_HEADROOM[k]
+        if v > cap:
+            out.append(f"{k} {v:,.0f} > {cap:,.0f} ({v/cap:.2f}x over"
+                       + (f", {DEFAULT_HEADROOM[k]*100:.0f}% routability ceiling)" if k == "LUT" else ")"))
+    return out
 
 
 # --------------------------------------------------------------------------

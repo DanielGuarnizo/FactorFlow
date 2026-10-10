@@ -116,7 +116,10 @@ class Settings(metaclass = MetaSettings):
     # more cycles. With this enabled the 4,096-PE mapping scores 0.00006x -- it would
     # never have been chosen. Calibrated to <0.5% LUT error on our own U55C builds;
     # see resource_model.py. Default False so existing results stay reproducible.
-    RESOURCE_FEASIBILITY_IN_WART = False
+    # DEFAULT TRUE since 2026-10-10 (BOTTLENECK_LOG #128): the numbers now come from
+    # src/codegen/feasibility.py, calibrated on the two designs that actually routed,
+    # and an infeasible mapping scores 0 rather than being merely unattractive.
+    RESOURCE_FEASIBILITY_IN_WART = True
     # If True, drain reads will be assumed at zero energy cost for all levels, this is equivalent to
     # assuming that the last write bypasses the target level, going upward, and directly writes in the
     # above level, thus negating the need for a read to drain. As a result, drains also don't contribute
