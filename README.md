@@ -48,18 +48,24 @@ To verify that Accelergy works correctly, run: `python -m architectures.accelerg
 
 ## Usage
 
-There are two ways to launch FactorFlow:
+This version of FactorFlow chooses a whole accelerator with one command (see "Choosing an accelerator" below):
 
-- Run [`main_cli.py`](main_cli.py) and follow its help menu for more information.
+```bash
+python FactorFlow/main_cli.py designs/L128/config.json
+```
+
+FactorFlow's original use, mapping a computation on an architecture you describe, can be launched in two ways:
+
+- Run [`mapper_cli.py`](mapper_cli.py) and follow its help menu for more information.
 This is intended for normal usage, it allows you to pick the architecture specification and the target computation through the CLI.
 You may also provide your own python file with a custom architecture as shown in [`example_arch.py`](architectures/example_arch.py).
 Some example commands:
-  - `python main_cli.py -h`: prints the help menu;
-  - `python main_cli.py eyeriss KQV`: run FF with the existing Eyeriss model for the KQV GEMM;
-  - `python main_cli.py simba 128 768 512`: run FF with the existing Simba model and for a GEMM with $\mathrm{M}:128,\: \mathrm{K}:768,\: \mathrm{N}:512$.
-  - `python main_cli.py eyeriss-conv 128 768 512 128 768 512`: run FF with the existing Eyeriss model and for a convoluion with $\mathrm{M}:128,\: \mathrm{P}:768,\: \mathrm{Q}:512$, $\mathrm{C}:128,\: \mathrm{R}:768,\: \mathrm{S}:512$.
-  - `python main_cli.py simba-conv 128 768 512 128 768 512 2 2 1 1`: run FF with the existing Simba model and for a convoluion with $\mathrm{M}:128,\: \mathrm{P}:768,\: \mathrm{Q}:512$, $\mathrm{C}:128,\: \mathrm{R}:768,\: \mathrm{S}:512, \mathrm{Pstride}:2, \mathrm{Qstride}:2, \mathrm{Rdilation}:1, \mathrm{Sdilation}:1$.
-  - `python main_cli.py architectures/example_arch.py architectures/example_comp.py`: run FF with the architecture provided in `example_arch.py` and for the computation and coupling in `example_comp.py`.
+  - `python mapper_cli.py -h`: prints the help menu;
+  - `python mapper_cli.py eyeriss KQV`: run FF with the existing Eyeriss model for the KQV GEMM;
+  - `python mapper_cli.py simba 128 768 512`: run FF with the existing Simba model and for a GEMM with $\mathrm{M}:128,\: \mathrm{K}:768,\: \mathrm{N}:512$.
+  - `python mapper_cli.py eyeriss-conv 128 768 512 128 768 512`: run FF with the existing Eyeriss model and for a convoluion with $\mathrm{M}:128,\: \mathrm{P}:768,\: \mathrm{Q}:512$, $\mathrm{C}:128,\: \mathrm{R}:768,\: \mathrm{S}:512$.
+  - `python mapper_cli.py simba-conv 128 768 512 128 768 512 2 2 1 1`: run FF with the existing Simba model and for a convoluion with $\mathrm{M}:128,\: \mathrm{P}:768,\: \mathrm{Q}:512$, $\mathrm{C}:128,\: \mathrm{R}:768,\: \mathrm{S}:512, \mathrm{Pstride}:2, \mathrm{Qstride}:2, \mathrm{Rdilation}:1, \mathrm{Sdilation}:1$.
+  - `python mapper_cli.py architectures/example_arch.py architectures/example_comp.py`: run FF with the architecture provided in `example_arch.py` and for the computation and coupling in `example_comp.py`.
 
 - Customize and run [`main.py`](main.py).
 This is the best option to experiment with and modify FF, with `main.py` being a minimal script which runs FF on the hardcoded architecture and computation.
@@ -171,3 +177,92 @@ Data for bandwidths is always in $words/clock\textrm{-}cycle$, and is divided be
 <p align="center">
   <img src="static/buffet.png" width="250px"/>
 </p>
+
+## Choosing an accelerator, not only a mapping
+
+This version of FactorFlow is extended to decide a whole accelerator. The only input is a `config.json`:
+
+```json
+{"workload":  {"M": 128, "C": 128, "P": 28, "Q": 28, "R": 3, "S": 3},
+ "precision": "fp32",
+ "board":     "alveo-u55c"}
+```
+
+```bash
+python FactorFlow/main_cli.py designs/L128/config.json      # -> designs/L128/1_factorflow/
+```
+
+FactorFlow chooses the array, the mapping, the memory interface, the clock and the floorplan together, and writes a
+specification a generator can build without deciding anything. The command has no options, and a config with anything
+else in it is refused. FactorFlow is self-contained: everything it needs is in this folder, and it imports nothing from
+the repository around it.
+
+| written to `1_factorflow/` | what |
+|---|---|
+| `ff_arch.json` | the full specification of the accelerator (`targets/rowsplit/README.md` documents every field): all the next step reads |
+| `check/ff_arch.json` | the same accelerator on a small layer, for the simulation that checks the generated hardware |
+| `SUMMARY.txt` | the choice in words: architecture, time, the four resources, what each parameter rests on, the runner-ups, why it won |
+| `search.json` | the search: the space, how many points were excluded and why, the designs that count as equal, the best of each array size |
+
+`provenance` in both `ff_arch.json` says who made it: `kind` is `choice` for this command.
+
+### The objective
+
+FactorFlow minimises **execution time x share of the board**. The share is the largest, over LUT, registers, DSP and
+BRAM, of `(design - shell) / device`: the vendor shell is there whatever is built. The model's time is within 0.1 % to
+4.8 % of the card's on the five designs that ran, so two designs whose products differ by less than 5 % count as equal,
+and the faster one is chosen (then fewer LUTs, then the name: the result is deterministic). The objective is part of
+FactorFlow, not an option.
+
+### The search
+
+It is exact, and takes less than half a minute on the layers below. The target gives the time and the
+resources of all the points of a structure at once, so the objective of **every** point is computed. Only what the
+objective does not need is saved: the floorplan and FactorFlow's mapping run are done for the points in order of their
+objective, up to the first one beyond the tie window of the best buildable design. `search.py` states the argument, and
+`tests/factorflow/test_search.py` compares it with the search that visits every point. The number of processes (at most
+32, niced) never changes the result.
+
+| layer (M,C,P,Q,R,S) | designs that can be generated | time |
+|---|---|---|
+| 64,64,56,56,3,3 | 18.0 M | 19 s |
+| 128,128,28,28,3,3 | 18.3 M | 25 s |
+| 512,512,7,7,3,3 | 241.1 M | 16 s |
+
+Whole command, 32 processes on a 64-thread machine with a load of 50; peak memory 0.5 GiB over all processes.
+
+### Where things are
+
+| where | what |
+|---|---|
+| `main_cli.py` | the command above |
+| `choose.py` | reads the config, runs the search, writes the output |
+| `search.py` | the search, over worker processes |
+| `design_space.py` | what a hardware family must define, the objective, the budget, the evidence rules, one design's evaluation |
+| `targets/<name>/` | one hardware family each: its parameters, limits, and models of cycles, resources and routing |
+| `boards/` | one board each: capacities, shell, per-SLR limits |
+| `diagnose.py` | pinned and filtered searches, for tests and diagnostics |
+| `mapper_cli.py`, `main.py` | FactorFlow's original use: one computation on one architecture |
+
+A family is a **target**: a parameter space, with what can be built and what every point costs on a board. To add one,
+define what `design_space.py` lists in `targets/<name>/target.py`; `main_cli.py` searches every family there is. Every
+feature of a design carries its **evidence**: `measured` (ran on the board), `cosim` (ran in simulation of the generated
+hardware), `model` (priced from other measurements), `unproven` (no measurement supports it) or `failed` (built and
+failed, or beyond a limit that a failure or a measurement sets). A design with a failed feature is never chosen.
+
+### Tests and diagnostics
+
+`diagnose.py` runs the same search with something imposed on it: a pinned parameter, a smaller budget, a minimum of
+evidence, time alone as the objective. Its output is marked `"kind": "diagnostic"` with everything imposed, so it can't be
+mistaken for FactorFlow's choice, and it refuses to overwrite one.
+
+```bash
+python FactorFlow/diagnose.py config.json --out DIR --pin groups=4 --pin cols=8      # python FactorFlow/diagnose.py -h
+```
+
+`Settings.OBJECTIVE = "latency"` makes the original mapper look for the fastest mapping instead of the best WART
+(FLOPs/EDPoU): the choice of an accelerator uses it, because its boards have no measured energy model. A memory level may
+also declare `read_channels`: operands that reach the level below over separate interfaces, each with its own bandwidth
+and blocking round-trip latency (see `readChannelsLatency` in `model.py`).
+
+The tests are in `tests/factorflow/` of the repository around this folder; `python test.py` runs FactorFlow's original ones.

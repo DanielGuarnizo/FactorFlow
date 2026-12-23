@@ -78,24 +78,68 @@ def run_engine(arch : Arch, comp : Shape, coupling : Coupling, bias_read : bool,
         raise e
     
     if Settings.VERBOSE:
-        print(f"\nFinished in: {end_time:.3f}s")
-        
-        print(f"\nBest mapping found with:\n\tWart: {wart:.3e}\n\tEDP: {edp:.3e} (J*cycle)\n\tEnergy: {energy:.3e} (uJ)\n\tLatency: {latency:.3e} (cc)")
-        print("\nMapping:")
-        printFactors(arch)
-        
-        print("\nFinal MOPs per memory level:")
-        printMOPs(arch)
-        print("\nFinal Latency per level:")
-        printLatency(arch)
-        
-        if Settings.PADDED_MAPPINGS:
-            print("")
-            printPadding(arch, comp)
+        printResults(arch, comp, wart, edp, energy, latency, end_time)
     elif verbose:
         printFactors(arch)
     
     return edp, mops, energy, latency, utilization, end_time, arch
+
+"""
+Print the full report of a mapped architecture: the objective, the mapping,
+and MOPs and latency per level.
+"""
+def printResults(arch : Arch, comp : Shape, wart : float, edp : float, energy : float, latency : float, end_time : float) -> None:
+    print(f"\nFinished in: {end_time:.3f}s")
+    
+    print(f"\nBest mapping found with:\n\tWart: {wart:.3e}\n\tEDP: {edp:.3e} (J*cycle)\n\tEnergy: {energy:.3e} (uJ)\n\tLatency: {latency:.3e} (cc)")
+    print("\nMapping:")
+    printFactors(arch)
+    
+    print("\nFinal MOPs per memory level:")
+    printMOPs(arch)
+    print("\nFinal Latency per level:")
+    printLatency(arch)
+    
+    if Settings.PADDED_MAPPINGS:
+        print("")
+        printPadding(arch, comp)
+
+"""
+A mapped architecture as a plain dict, for machine-readable output: the
+objective and, per level, the loops (outermost first, factors of 1 omitted),
+the data moved and the latency.
+"""
+def resultRecord(arch : Arch, wart : float, edp : float, energy : float, latency : float, utilization : float, end_time : float) -> dict:
+    levels = []
+    for level in arch:
+        entry = {"name": level.name, "type": type(level).__name__}
+        if hasattr(level, "factors"):
+            dims = level.dataflow or []
+            entry["factors"] = {dim: level.factors.dimProduct(dim) for dim in dims if level.factors.dimProduct(dim) > 1}
+            # the loops that iterate, outermost first (for a fanout: the spatial dims)
+            entry["order"] = [dim for dim in dims if level.factors.dimProduct(dim) > 1]
+        if isinstance(level, MemLevel):
+            entry["reads"] = {"in": level.in_reads, "w": level.w_reads, "out": level.out_reads}
+            entry["writes"] = {"in": level.in_writes, "w": level.w_writes, "out": level.out_writes}
+            entry["read_bandwidth"] = level.read_bandwidth
+            entry["write_bandwidth"] = level.write_bandwidth
+            entry["latency"] = level.getSettedLatency()
+            if hasattr(level, "read_channel_cycles"):
+                entry["read_channel_cycles"] = dict(level.read_channel_cycles)
+        levels.append(entry)
+    return {"name": arch.name, "wart": wart, "edp": edp, "energy": energy, "latency": latency, "utilization": utilization, "runtime_s": end_time, "levels": levels}
+
+"""
+EXECUTION TIME of a mapped architecture: its latency plus the cycles no level
+carries (`arch.fixed_cycles`, e.g. an output tail or a runtime's launch), at
+the clock it runs at (`arch.clock_mhz`). Both attributes are optional
+(0 cycles, 1 MHz), so an architecture without them is ranked by latency.
+"""
+def timeRecord(arch : Arch, latency : float) -> dict:
+    fixed = float(getattr(arch, "fixed_cycles", 0) or 0)
+    clock = float(getattr(arch, "clock_mhz", 1) or 1)
+    cycles = latency + fixed
+    return {"fixed_cycles": fixed, "cycles": cycles, "clock_mhz": clock, "time_ms": cycles/(clock*1e3)}
 
 """
 Forcefully stop a running engine's threads.

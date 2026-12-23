@@ -118,15 +118,12 @@ def updateStats(arch : Arch, bias_read : bool) -> tuple[float, int]:
                 latency_fill_update = cc_per_all_tiles + previous_fanout_pe_to_pe_warmup*cc_per_tile
             else:
                 latency_fill_update = ((level.getFill() + level.getUpdate())/scaling)*(1/level.write_bandwidth)
+            channels = getattr(level, "read_channels", None)
+            if channels:
+                latency_read_drain = readChannelsLatency(level, channels, scaling, cc_per_all_tiles)
             latency = max(latency_read_drain, latency_fill_update)
             stall_cycles = latency - cc_per_all_tiles
             level.setLatency(latency_read_drain = latency_read_drain*level.temporal_iterations, latency_fill_update = latency_fill_update*level.temporal_iterations, cc_per_tile = cc_per_tile, stall_cycles = stall_cycles*level.temporal_iterations, ideal_bandwidth_read = ideal_bandwidth_read, ideal_bandwidth_update = ideal_bandwidth_update, ideal_bandwidth_fill = ideal_bandwidth_fill, ideal_bandwidth_drain = ideal_bandwidth_drain)
-            if level.rd_latency_per_float > 0:
-                level.latency_read_drain  += (level.getRead() / level.active_instances
-                                              * level.rd_latency_per_float)
-            if level.wr_latency_per_float > 0:
-                level.latency_fill_update += (level.getUpdate() / level.active_instances
-                                              * level.wr_latency_per_float)
             #Timeloop does this (loosing knowledge of true behaviour): cc_per_tile = cc_per_tile*level.factors.fullProduct()
             previous_fanout_pe_to_pe_warmup = 0
             cc_per_tile = latency
@@ -158,41 +155,86 @@ def updateStats(arch : Arch, bias_read : bool) -> tuple[float, int]:
     return WMOPs, max_latency
 
 """
+PER-OPERAND READ CHANNELS (optional, per MemLevel).
+
+By default a level serves every operand's reads through one `read_bandwidth`.
+A level whose operands reach the level below over SEPARATE interfaces -- for
+example several AXI masters for activations and one for weights -- declares them
+instead as `level.read_channels`, a list of dicts:
+
+    name             a label for reports (optional)
+    operands         the operands this channel carries, e.g. ["in"]
+    bandwidth        words per cycle it sustains with no memory latency
+    words_per_txn    words per blocking transaction (a burst or cache line)
+    ports            transactions it keeps in flight at once (one per master)
+    extra_latency    cycles each round of `ports` transactions waits on memory,
+                     beyond what `bandwidth` already accounts for
+    stalls_consumer  True: the consumer waits on every round (no buffer holds the
+                     next data), so the waiting ADDS to max(compute, transfer).
+                     False: the channel fetches ahead into a buffer, so it only
+                     binds when transfer plus waiting exceeds everything else.
+  optional:
+    rounds           blocking rounds of the BUSIEST port, for all the data the level
+                     reads through this channel (a total, like the level's read
+                     counts). Replaces words/(words_per_txn*ports), which assumes the
+                     ports share the words evenly and in whole transactions; a
+                     target that loads its ports unevenly, or in whole transactions
+                     per block, states the count instead.
+    buffer_words     only for a channel that does not stall the consumer: how many
+                     words it can fetch ahead of it (its buffer). While a stalling
+                     channel holds the consumer, this one fills its buffer and then
+                     waits, so its fetching resumes only when the stall ends: its
+                     latency grows by max(0, stall - time to fill the buffer).
+                     Absent: the buffer is unbounded (the channel never waits).
+
+Each channel takes words/bandwidth cycles plus rounds * extra_latency, with
+rounds = words/(words_per_txn*ports) unless stated; the level's read latency is
+the slowest channel. Operands no channel names keep the shared
+`read_bandwidth`. Levels without the attribute are modelled exactly as before.
+Each channel's total is left on the level as `level.read_channel_cycles`
+({name: cycles}) so a report can say which binds.
+"""
+def readChannelsLatency(level, channels : list[dict], scaling : float, cc_per_all_tiles : float) -> float:
+    covered, own = set(), []
+    stall = 0.0 # cycles the stalling channels hold the consumer, per tile
+    for ch in channels:
+        covered.update(ch["operands"])
+        words = sum(getattr(level, f"{op}_reads") for op in ch["operands"])/scaling
+        transfer = words/ch["bandwidth"]
+        if ch.get("stalls_consumer", False):
+            transfer = max(transfer, cc_per_all_tiles)
+        rounds = ch["rounds"]/scaling if ch.get("rounds") is not None else words/(ch["words_per_txn"]*ch["ports"])
+        total = transfer + rounds*ch.get("extra_latency", 0)
+        if ch.get("stalls_consumer", False):
+            stall = max(stall, total - cc_per_all_tiles)
+        own.append((ch, words, total))
+    latency, cycles = cc_per_all_tiles, {}
+    for ch, words, total in own:
+        if not ch.get("stalls_consumer", False) and ch.get("buffer_words") is not None and words > 0:
+            # bounded run-ahead: the buffer fills during the stall, then the channel waits
+            prefetch = total*min(1.0, ch["buffer_words"]/words)
+            total += max(0.0, stall - prefetch)
+        latency = max(latency, total)
+        cycles[ch.get("name", "+".join(ch["operands"]))] = total*level.temporal_iterations
+    rest = (sum(getattr(level, f"{op}_reads") for op in ("in", "w", "out") if op not in covered)
+            + (level.getDrain() if not Settings.FREE_DRAINS else 0))/scaling
+    level.read_channel_cycles = cycles
+    return max(latency, rest/level.read_bandwidth)
+
+"""
 Weighted Arithmetic Intensity (WART)
 
 It is equivalent to FLOPs/EDPoU, where EDPoU = (Energy * Latency) / Utilization
 => Maximizing the WART minimizes the EDPoU.
 """
-_REPORTED_INFEASIBLE = []
-
-
 def Wart(arch : Arch, comp : Shape, bias_read : bool, utilization_exponent : int = 1) -> float:
     FLOPs = comp.FLOPs()
     WMOPs, max_latency = updateStats(arch, bias_read)
     utilization = arch.spatialUtilization()**utilization_exponent if Settings.UTILIZATION_IN_WART else 1
-    # --- resource/interconnect feasibility -------------------------------
-    # `spatialUtilization` REWARDS filling the mesh, and nothing here costs the
-    # interconnect (see the TODO above about NoC modeling). Measured consequence
-    # on a real U55C: FF chose 4,096 PEs for our conv; the design sustained
-    # 9 MACs/cycle (0.22% of its lanes) and Vivado refused to route it at 86.85%
-    # vertical wire utilisation, while 256 PEs cost only 4.8% more cycles.
-    # This factor makes an unbuildable mapping score strictly worse than a
-    # buildable one. Opt-in so existing results stay reproducible.
-    if getattr(Settings, "RESOURCE_FEASIBILITY_IN_WART", True):
-        # NOT wrapped in try/except any more. A cost model that can vanish
-        # silently is worse than none, because the search still reports
-        # success -- and that is how a 4,096-lane mapping survived for months.
-        from resource_model import feasibility_penalty, violations
-        pen = feasibility_penalty(arch)
-        if pen == 0.0 and not _REPORTED_INFEASIBLE:
-            # Say it once, loudly, with the binding resource named.
-            _REPORTED_INFEASIBLE.append(True)
-            print("[resource_model] THIS ARCHITECTURE CANNOT BE BUILT on the "
-                  "target device; every mapping in it scores 0.\n"
-                  + "\n".join(f"[resource_model]   {v}" for v in violations(arch))
-                  + "\n[resource_model] Choose a mesh with "
-                    "`python -m codegen.plan` instead of by hand.")
-        utilization *= pen
+    if Settings.OBJECTIVE == "latency":
+        # Fastest mapping wins. Spatial utilization needs no separate weight here:
+        # an under-used array already shows up as a longer latency.
+        return 1/max_latency
     return (FLOPs/(WMOPs*max_latency))*utilization
 
 """
