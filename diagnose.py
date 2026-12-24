@@ -6,8 +6,6 @@
                                   parameter gives one point
     --budget name=amount[,...]    resources that replace the board's budget, e.g. lut=671350,bram=1382
     --utilisation FRACTION        the fraction of the device that replaces the board's
-    --evidence LEVEL              only points at least this well supported: measured, cosim, model, unproven (the
-                                  default); "failed" refuses nothing, to look at a design that failed
     --objective NAME              "time x share" (FactorFlow's, the default) or "time"
     --target NAME|FILE            one hardware family of targets/, or a target file, instead of all of them
     --workers N                   processes; it never changes the result
@@ -22,7 +20,7 @@ import os
 import sys
 
 from choose import choose, read_config
-from design_space import EVIDENCE, OBJECTIVE, OBJECTIVES, TargetError
+from design_space import OBJECTIVE, OBJECTIVES, TargetError
 
 
 def parse_value(text: str, like: list):
@@ -46,7 +44,7 @@ def parse_value(text: str, like: list):
 
 def pinner(pins: dict):
     """The function that replaces the value lists of the pinned parameters. New values are allowed: the target's legal()
-    and evidence judge them like any other."""
+    judges them like any other."""
     def pin(space: dict) -> dict:
         unknown = sorted(set(pins) - set(space))
         if unknown:
@@ -82,7 +80,6 @@ def main(argv: list) -> int:
     ap.add_argument("--pin", action="append", default=[], metavar="NAME=VALUE[,VALUE]")
     ap.add_argument("--budget", default="", metavar="NAME=AMOUNT[,...]")
     ap.add_argument("--utilisation", type=float)
-    ap.add_argument("--evidence", choices=EVIDENCE, default="unproven")
     ap.add_argument("--objective", choices=list(OBJECTIVES), default=OBJECTIVE)
     ap.add_argument("--target")
     ap.add_argument("--workers", type=int)
@@ -100,10 +97,9 @@ def main(argv: list) -> int:
         cfg = read_config(a.config)
         keep_choices(a.out)
         imposed = {k: v for k, v in (("pinned", pins), ("budget", budget), ("utilisation", a.utilisation),
-                                     ("evidence", a.evidence if a.evidence != "unproven" else None),
                                      ("objective", a.objective if a.objective != OBJECTIVE else None),
                                      ("target", a.target and os.path.basename(a.target))) if v}
-        best = choose(cfg, a.out, target=a.target, objective=a.objective, evidence_min=a.evidence, budget=budget,
+        best = choose(cfg, a.out, target=a.target, objective=a.objective, budget=budget,
                       utilisation=a.utilisation, pin=pinner(pins), provenance={"kind": "diagnostic", "imposed": imposed},
                       workers=a.workers)
     except TargetError as e:

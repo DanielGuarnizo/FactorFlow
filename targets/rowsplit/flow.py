@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""The word counts of the position flow (grp_ctrl = flow): one place for every generator, stage 2 and FactorFlow.
+"""The word counts of the position flow (grp_ctrl = flow), for the models and the generators alike.
 
 A flow kernel moves one word per position PAIR on every link of the array, N/2 pairs a pass of N positions, and no
 stage ever waits for a block or a pass to end. The stages' pipelines are filled and emptied by extra words:
@@ -11,9 +10,6 @@ stage ever waits for a block or a pass to end. The stages' pipelines are filled 
   the afeed sends a dummy pass, the stream, and tail_words() words more (their data are never used)
   the wpace sends the weights (cols a pass), then NP + tail_words() zero words, the last one the grp's end mark
 """
-
-
-MAX_PAIRS = 64          # pairs a pass: the drain's accumulator is a delay line of that many 64-bit words
 
 
 def tree_depth(n: int) -> int:

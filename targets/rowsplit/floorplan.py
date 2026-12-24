@@ -1,531 +1,278 @@
-"""The SLR floorplan model of the row-split pipe family: which SLR every module sits in, what that
-costs, and the best assignment. target.py prices every point of the space with it (price_rowsplit)
-against the ROUTED ENVELOPE; the packaging step applies the assignment FactorFlow priced.
+"""The floorplan: the region of the chip (SLR) every module sits in, and what that asks of the chip's routing.
 
-The model, every constant with its source (the board's own numbers are in boards/alveo_u55c.py):
-  * U55C = 3 SLRs in a column, HBM at the bottom of SLR0: every AXI bundle's channels run down
-    to SLR0 (hmss_0 and the HBM ports are there).
-  * A FIFO link between SLR a and SLR b costs width_bits + 2 handshake wires on every boundary
-    between a and b; an AXI bundle of an instance in SLR s costs its data width + AXI_CTRL on
-    every boundary below s (a read master: R data + AR channel; a write master: W + AW + B).
-  * WHOLE-DESIGN basis (2026-12-22): an SLR's fill = (the kernel's use there + the platform's own
-    footprint there, platform(bundles)) / the SLR's sites (SITES_U55C), per resource (LUT, DSP,
-    BRAM), against ENVELOPE; a boundary's SLLs = the kernel's + PLATFORM_SLL. This is the basis of
-    report_utilization -slr, so the price and the envelope compare like with like. (Until then the
-    kernel alone was divided by CAPACITY_U55C, the dynamic region's room: p8g7c priced 0.60 there and
-    failed at 72.3% LUT / 85.1% BRAM of its whole SLR0.)
-  * WIRE demand (2026-12-22): an SLR's fill is also its net wirelength (module_wire() of every instance
-    there + the platform's, which grows with the AXI bundles in SLR0) over WIRE_ENVELOPE. LUT, BRAM, DSP
-    and SLLs did not separate p8g7c_fp2 (25 bundles, not routable) from g8c8n128 (19 bundles, routed); the
-    wirelength does, because hmss_0 (the AXI bundles' HBM paths) is its largest owner in SLR0.
-  * Module sizes: the caller's, per instance: FactorFlow's own price of the point (target.py
-    floorplan_sizes(): the measured g8c8m2l2 table SIZES_2410 scaled by the model's ratio, so a
-    128-bit-link drain is its own size, not the 512-bit table's), or a measured synthesis report.
+A region holds the modules put in it, the FIFOs they read and the platform's own logic. A boundary between two regions
+is crossed by every link and every memory port that connects the two sides: a memory port reaches down to the HBM, below
+the first region. place() finds the floorplan that spreads the design best: the smallest largest share of routing_of().
 
-THE ENVELOPE (LUT, DSP, BRAM) = (0.7116, 0.5167, 0.6101) of an SLR, WIRE_ENVELOPE, SLL_ENVELOPE =
-15,734 / 23,040, whole design: the largest ROUTED design's. It is what the search balances against, not a limit:
-Score = the worst PRESSURE, min-max: each SLR's fill and each boundary's SLLs over the envelope,
-then their sum. pressure <= 1.0 = within what has routed.
-FAILED_AT is the limit: what a build that did not route was at, when it was asked for a clock the family meets (100 MHz).
-Between the two nothing is known at the clocks FactorFlow asks for, and the point is 'unproven' (target.py _routing()).
-
-The search (RowSplitPrice, price_rowsplit) works in module COUNTS, because the row-split topology is symmetric:
-~10-80 ms a shape, deterministic, so every point that could be chosen is priced. evaluate() is the same cost of an
-instance -> SLR assignment, written independently; tests/factorflow/test_floorplan.py checks that they agree.
+The groups of a kernel are all alike, and so are its drains and its feeders, so a floorplan is counted, not listed: a
+STATE is (A, y, F, m, w, d) with A[a][r] the groups whose activation feeder sits in region a and whose compute group in
+region r, y[s] the drains of region s, F[k] the region of weight feeder k (which feeds groups k*gf ..., the groups being
+numbered by region), m[k] and w[k] the regions of merge k and its writer (for the drains k*dm ..., numbered by region too),
+d = 1 if a chain of groups runs downwards.
 """
 from __future__ import annotations
 
-import json
+import functools
 
-from boards.alveo_u55c import (HBM_SLR, N_SLR, PLATFORM_SLL, SITES_U55C, SLL_PER_BOUNDARY,
-                               platform)
-from targets.rowsplit.builds import BUILDS, MC3
+from boards.alveo_u55c import (HBM_SLR, N_SLR, PLATFORM_SLL, PLATFORM_WIRE, PLATFORM_WIRE_PER_BUNDLE, REGION_ROWS, REGION_WIRE,
+                               SITES, SLL_PER_BOUNDARY, platform)
+from targets.rowsplit import cost
+from targets.rowsplit.hardware import AFEED_PACK, LANES, is_chain, knob, link_words
 
-# AXI channel wires besides the data bus (AXI4 at Bambu's widths, 32-bit address): AR or AW
-# (addr 32 + len 8 + size 3 + burst 2 + lock 1 + cache 4 + prot 3 + qos 4 + region 4 + id 1 +
-# valid/ready 2 = 64) plus R (resp 2 + last 1 + id 1 + valid/ready 2 = 6) or W+B (strb 64 +
-# last 1 + valid/ready 2, B resp 2 + id 1 + valid/ready 2 = 72).
-AXI_CTRL = {"read": 64 + 6, "write": 64 + 72}
-HANDSHAKE = 2     # write + full_n (or read + empty_n): the FIFO's control across the cut
-
-# Per-kind kernel-synthesis sizes (LUT, DSP, RAMB36): g8c8m2l2's kernel synthesis,
-# report_utilization -hierarchical (polar_fp/diag/ooc_hier.rpt), Bambu 2024.10, vendor pe.
-SIZES_2410 = {"grp": (57_843, 496, 0), "drain": (17_139, 18, 16), "afeed": (7_798, 0, 64),
-              "wfeed": (4_899, 0, 32), "merge": (2_169, 0, 0), "writer": (859, 0, 0),
-              "fifo1024": (618, 0, 0), "fifo512": (318, 0, 0)}
+BEAT_BITS = 32 * LANES
+HANDSHAKE = 2                  # a FIFO's control wires
+AXI_WIRES = {"read": BEAT_BITS + 70, "write": BEAT_BITS + 136}       # a memory port: its data, address and control
+# The vertical wiring a kernel needs in a region, in tiles: the nets inside a module, for each of its LUTs, and the rows a link
+# runs in the region of each of its ends, for each bit of both together. A link that passes through a region takes all its rows
+WIRE_PER_LUT, WIRE_PER_LINK_BIT = 11.2, 69
+RESOURCES = ("lut", "dsp", "bram", "wiring")
+REGIONS = range(N_SLR)
 
 
-def fifo_size(width: int) -> tuple:
-    # dataflow_fifo after fifo_nozero, 32 deep: 30 LUT + 296 LUTRAM per 512 bits (ooc_hier.rpt)
-    return (round(30 + 296 * width / 512), 0, 0)
+def compositions(n: int, k: int = N_SLR) -> list:
+    """Every way to put n equal things in k regions."""
+    return [(n,)] if k == 1 else [(i,) + r for i in range(n + 1) for r in compositions(n - i, k - 1)]
 
 
-def evaluate(asg, inst, links, axi, size, cap=None, plat=None):
-    """The cost of an instance -> SLR assignment `asg`, link by link: the reference RowSplitPrice's counted cost is
-    tested against (tests/factorflow/test_floorplan.py).
-    -> (SLLs per boundary, platform included; kernel use per SLR [LUT, DSP, BRAM, wire]; pressure per SLR =
-    the worst of its whole-design (kernel + platform) LUT / DSP / BRAM / wire over the envelope's capacity
-    there). cap / plat default to envelope_basis(len(axi)) (one AXI entry per bundle)."""
-    dcap, dplat = envelope_basis(len(axi))
-    cap, plat = cap or dcap, plat or dplat
-    bnd = list(PLATFORM_SLL)
-    use = [[0.0, 0.0, 0.0, 0.0] for _ in range(N_SLR)]
-    for n in inst:
-        for r in range(3):
-            use[asg[n]][r] += size[n][r]
-        use[asg[n]][3] += module_wire(n, size[n])
-    for p, c, w in links:
-        a, b = sorted((asg[p], asg[c]))
-        for k in range(a, b):
-            bnd[k] += w + HANDSHAKE
-        fs = fifo_size(w)
-        for r in range(3):
-            use[asg[c]][r] += fs[r]
-    for n, w in axi:
-        a, b = sorted((asg[n], HBM_SLR))
-        for k in range(a, b):
-            bnd[k] += w
-    fill = [max((use[s][r] + plat[s][r]) / cap[s][r] if cap[s][r] else (0 if use[s][r] == 0 else 9.9)
-                for r in range(min(4, len(cap[s])))) for s in range(N_SLR)]
-    return bnd, use, fill
+class Shape:
+    """All a floorplan depends on: how many modules of each kind, their sizes, the width of their links."""
 
+    def __init__(self, G, cols, p_w, masters, link, sizes, chain=False, p_out=1):
+        self.G, self.cols, self.p_w, self.masters, self.link, self.chain = G, cols, p_w, masters, link, chain
+        self.p_out, self.dm, self.gf, self.bundles = p_out, cols // p_out, G // p_w, G * masters + p_w + p_out
 
-def whole_fill(use, plat=None, bundles=0) -> list:
-    """Per SLR, [LUT, DSP, BRAM] of the WHOLE design (kernel use + platform) as a fraction of the SLR's
-    sites: the numbers report_utilization -slr prints (placed)."""
-    plat = plat or platform(bundles)
-    return [[round((use[s][r] + plat[s][r]) / SITES_U55C[s][r], 4) for r in range(3)] for s in range(N_SLR)]
+        def use(kind, reads=(), writes=()):     # a module and the FIFOs it reads: (LUT, DSP, block RAM, wiring)
+            lut, dsp, bram = sizes[kind][:3]
+            lut += sum(n * cost.fifo_lut(bits) for n, bits in reads)
+            ends = sum(n * (bits + HANDSHAKE) for n, bits in (*reads, *writes))
+            return lut, dsp, bram, WIRE_PER_LUT * lut + WIRE_PER_LINK_BIT / 2 * ends
+        words, beat, out = (1, AFEED_PACK * BEAT_BITS), (1, BEAT_BITS), (cols, link)
+        port = {k: (1, bits - HANDSHAKE) for k, bits in AXI_WIRES.items()}      # its end at the HBM is the platform's
+        self.grp = use("grp", (words, beat), (out,))
+        self.grpc = use("grpc", (words, beat, out), (out,)) if chain else self.grp      # a group chained to the one before it
+        self.drain = use("drain", ((1 if chain else G, link),), (beat,))
+        self.afeed = use("afeed", (), (words, *[port["read"]] * masters))
+        self.wfeed = use("wfeed", (), ((self.gf, BEAT_BITS), port["read"]))
+        self.merge, self.writer = use("merge", ((self.dm, BEAT_BITS),), (beat,)), use("writer", (beat,), (port["write"],))
+        self.capacity = [s + (REGION_WIRE,) for s in SITES]
+        self.platform = [p + (PLATFORM_WIRE[s] + PLATFORM_WIRE_PER_BUNDLE * self.bundles * (s == HBM_SLR),)
+                         for s, p in enumerate(platform(self.bundles))]
 
+    # ---- the cost of a state
+    def feeds(self, x, d) -> list:
+        """For each weight feeder, how many of its groups each region holds; x: the groups of each region."""
+        regions = [r for r in REGIONS for _ in range(x[r])][::-1 if d else 1]
+        return [[regions[k * self.gf:(k + 1) * self.gf].count(r) for r in REGIONS] for k in range(self.p_w)]
 
-# ---------------------------------------------------------------------- pricing (FactorFlow)
-# CORRECTION (2026-12-22, evening): the builds p8g7c, p8g6c and p8g7c_fp2 below were asked for 6.666 ns (150 MHz), a clock no
-# kernel of the family has reached, where every other build was asked for 10 ns. Their failures speak about that request;
-# they no longer limit anything here (FAILED_AT). dRP11/p8g7c_mc3, the same kernel asked for 10 ns, is running and decides.
-# THE ROUTED ENVELOPE on this platform, WHOLE-DESIGN basis (2026-12-22, polar_fp2/calib/CALIBRATION.txt and
-# polar_route/calib/CALIBRATION.txt): per SLR, kernel + platform over the SLR's sites, per resource; SLLs per
-# boundary, platform included. Placed = impl_1_slr_util_placed.rpt; FF = floorplan.json's kernel + platform(bundles).
-# Each limit is the LARGEST ROUTED design's, placed or as FactorFlow prices its floorplan, whichever is higher;
-# beside it the SMALLEST FAILED. A NECESSARY condition, not a measured threshold:
-#   LUT  routed 0.6775 placed = 0.7116 as FF prices it (g8c8n128 SLR0) | failed 0.6844 placed (dRP9/p8g7c_fp2 SLR0),
-#        0.6925 (p8g6c SLR0), 0.7233 (p8g7c SLR0). LUT does NOT separate them: 0.007 of an SLR placed, and FF's
-#        per-SLR LUT price errs by -0.03 .. +0.045. The WIRE limit below is what separates them.
-#   BRAM routed 0.6101 (rsn SLR1, unfloorplanned) | failed 0.7887 (s2rs SLR1: 17,396 overlaps with its LUT
-#        and SLLs inside what routed) and 0.8512 (p8g7c SLR0; p8g7c_fp2 0.5655 and p8g6c 0.5149 failed without it).
-#   DSP  routed 0.5167 (s2n1, g64_ffpick, g8c8n128 SLR0; FF prices DSP exactly) | no failure attributable.
-#   SLL  routed 15,600 placed / 15,734 FF (g8c8n128 SLR1|0) | no failure attributable (failed at 14,220..15,370).
-# The 2026-12-17 envelope (fill 0.73 of CAPACITY_U55C, SLL 10,624) was on the KERNEL-only basis and
-# priced p8g7c at 0.60 / 0.65 / 0.16 and 9,600 / 3,822 SLLs, inside; the build did not route.
-ENVELOPE = (0.7116, 0.5167, 0.6101)            # (LUT, DSP, BRAM) of an SLR's sites, whole design
-SLL_ENVELOPE = 15_734 / SLL_PER_BOUNDARY       # of a boundary's SLLs, whole design
-# WIRE DEMAND per SLR (2026-12-22; polar_route/diag: diag.tcl, wire.py; polar_route/calib/CALIBRATION.txt): the
-# half-perimeter wirelength, in CLB lengths (1 column or 1 row), of every net of a PLACED design, by the module that owns
-# the net, clipped to the SLR. MEASURED on the two failed builds' checkpoints (level0_wrapper_routed_error.dcp):
-#   SLR0                       total   hmss_0        grps          in the 128 x 128 windows the router gave up on
-#   dRP9/p8g7c_fp2 (level 7)  11.83 M  5.90 (49.9%)  1.85 (15.6%)  hmss_0 63%, grp 17%
-#   dRP9/p8g6c (1,722 ovl.)    9.54 M  3.49 (36.6%)  2.39 (25.0%)  hmss_0 47%, grp 28%
-# hmss_0 (the AXI bundles' HBM paths) is SLR0's largest owner of wire in both, 26-44 CLB per LUT cell against the grps'
-# 11-13: LUT fill cannot see it. Each constant is the mean of the two builds (p8g7c_fp2 / p8g6c):
-#   platform: shell + control, SLR0 1,765 / 1,553 K, SLR1 2,222 / 2,300, SLR2 725 / 709; per AXI bundle in SLR0 (hmss_0,
-#   the bundles' nets to the kernel, the kernel's AXI adapters) 257.4 / 169.9 K;
-#   modules: per instance afeed 150.2 / 169.3, wfeed 50.9 / 48.7, drain 72.6 / 63.6, merge 29.2 / 22.4, writer 38.1 /
-#   11.3 K; the grp per priced LUT 12.67 / 15.32. The links between modules (5% of SLR0's wire) are left out.
-# The model reads 10.23 M and 10.24 M where 11.83 and 9.54 M were measured (-14%, +7%): the placer, not only the module
-# counts, sets hmss_0's wire, so this is a ranking of demand, not a prediction of one build.
-WIRE_PLATFORM = (1_659_000, 2_261_000, 717_000)
-WIRE_PER_BUNDLE = 213_600
-WIRE_MODULE = {"afeed": 159_700, "wfeed": 49_800, "drain": 68_100, "merge": 25_800, "writer": 24_700}
-WIRE_PER_GRP_LUT = 14.0
-# WIRE_ENVELOPE: g8c8n128's SLR0 (19 bundles, the largest demand that ROUTED), as this model prices it at the floorplan it was
-# built with (its checkpoint is gone: never measured). The three 25-bundle builds that failed are 15-21% above it, but they
-# were asked for 150 MHz, so the wire demand limits nothing until a build at 100 MHz fails for it.
-WIRE_ENVELOPE = 8_865_000
-
-
-def _failed_at() -> tuple:
-    """(LUT, DSP, BRAM) of an SLR's sites: for each, the smallest share at which a build asked for a clock the family meets
-    did not route, among the builds that had more of it in one SLR than any that routed. A failure counts in every resource
-    in which it was beyond the routed ones, because nothing tells them apart: g8c8m2l2 and g8c8m2l2_fp (85.4% and 80.3% of
-    SLR1's LUT, 64.7% and 60.4% of SLR2's DSP), s2rs (78.9% of SLR1's BRAM)."""
-    out = []
-    for r, routed in zip(("lut", "dsp", "bram"), ENVELOPE):       # as placed, or as priced where that is more (ENVELOPE)
-        most = max([routed] + [max(b.regions[r]) for b in BUILDS if b.routed])
-        out.append(min(m for m in (max(b.regions[r]) for b in BUILDS
-                                   if b.outcome == "not routed" and b.asked_ns >= MC3) if m > most))
-    return tuple(out)
-
-
-FAILED_AT = _failed_at()                       # (0.8029, 0.6042, 0.7887)
-FILL_ENVELOPE = 1.0                            # fill = pressure: 1.0 = an SLR at ENVELOPE in its worst resource
-
-
-def envelope_basis(bundles: int, env=ENVELOPE) -> tuple:
-    """-> (cap, plat): per SLR, the envelope's capacity (SITES_U55C x env, per resource, absolute) and the
-    platform's own use there (platform(bundles)). A kernel's fill of an SLR = max over resources of
-    (kernel + plat) / cap: 1.0 = the whole design at the envelope. The fourth resource is the wire demand."""
-    pl = platform(bundles)
-    return ({s: tuple(SITES_U55C[s][r] * env[r] for r in range(3)) + (WIRE_ENVELOPE,) for s in range(N_SLR)},
-            {s: pl[s] + (WIRE_PLATFORM[s] + (WIRE_PER_BUNDLE * bundles if s == HBM_SLR else 0),) for s in range(N_SLR)})
-
-
-def module_wire(kind: str, size) -> float:
-    """The wire demand of one module instance (CLB lengths, see WIRE_MODULE); kind may be an instance's name."""
-    k = kind.rstrip("0123456789")
-    return WIRE_PER_GRP_LUT * size[0] if k in ("grp", "grpc") else WIRE_MODULE.get(k, 0)
-
-
-def wire_demand(use_wire, bundles: int) -> list:
-    """Per SLR, the whole design's wire demand over WIRE_ENVELOPE (kernel's use_wire + the platform's)."""
-    plat = envelope_basis(bundles)[1]
-    return [round((use_wire[s] + plat[s][3]) / WIRE_ENVELOPE, 4) for s in range(N_SLR)]
-
-
-READ_AXI = BEAT_AXI = 512
-
-
-def _compositions(n: int, k: int = 3) -> list:
-    """Every k-tuple of non-negative ints summing to n, in lexicographic order."""
-    if k == 1:
-        return [(n,)]
-    return [(i,) + r for i in range(n + 1) for r in _compositions(n - i, k - 1)]
-
-
-class RowSplitPrice:
-    """The best SLR floorplan of a row-split kernel, from its SHAPE (the module counts, the link
-    widths, the per-instance sizes), searched in counts instead of instances so FactorFlow can
-    price every point: the row-split topology is symmetric (every grp the same size, every drain,
-    every afeed), so an assignment is (a) which SLR holds each group's afeed and grp (9 classes,
-    counted), (b) how many drains each SLR holds, (c) the SLR of each weight feeder, the merge and
-    the writer. The cost model is evaluate()'s EXACTLY (the same FIFO, handshake and AXI wires),
-    and expand() turns a counted state into an instance assignment that evaluate() scores the same
-    (tests/factorflow/test_floorplan.py checks both).
-    Search: (1) exhaustive over the grp counts x the drain counts x the merge's SLR x the single
-    feeder's SLR (p_w = 1; more feeders sit where their groups' links are cheapest) x six afeed
-    policies (each SLR's afeeds beside their grps, or all moved down toward the HBM), the writer
-    in SLR0; (2) from the best few, local search over single moves (a group's class, a drain, a
-    feeder, the merge, the writer) until none improves -- only when (1) ends near the envelope.
-    Deterministic. Score as score(): (worst pressure, sum of pressures)."""
-
-    def __init__(self, G, cols, p_w, masters, link, sizes, cap=None,
-                 fill_max=FILL_ENVELOPE, sll_max=SLL_ENVELOPE, afeed_bits=1024, wfeed_bits=512, chain=False,
-                 plat=None):
-        self.G, self.cols, self.p_w, self.m_af, self.link = G, cols, p_w, masters, link
-        # reduce chain (2026-12-18): grp g-1 -> grp g hops (cols links each) and the last grp -> every drain
-        # instead of the all-to-all grp -> drain links; group 0 is the plain grp, groups 1..G-1 the chained
-        # 'grpc' (sizes['grpc']), which consume the hop FIFOs; a drain consumes one FIFO. The chain runs in
-        # group order through the groups sorted by their grp's SLR, upward (d = 0: group 0 lowest) or
-        # downward (d = 1), the state's sixth entry.
-        self.chain = bool(chain)
-        # whole-design basis: the platform's per-SLR use rides on the kernel's (envelope_basis); the AXI
-        # bundles are the stage-2 count (afeeds x masters + weight feeders + the writer)
-        self.bundles = G * masters + p_w + 1
-        dcap, dplat = envelope_basis(self.bundles)
-        cap = {k: tuple(v) + dcap[k][len(v):] for k, v in cap.items()} if cap else dcap
-        self.cap, self.plat = cap, plat or dplat
-        self.fill_max, self.sll_max = fill_max, sll_max
-        z = (0, 0, 0)
-        s = {k: tuple(sizes.get(k, z)) for k in ("grp", "drain", "afeed", "wfeed", "merge", "writer")}
-        s = {k: v + (module_wire(k, v),) for k, v in s.items()}          # the fourth resource: wire demand
-        fa, fw, fl, f5 = (fifo_size(b) + (0,) for b in (afeed_bits, wfeed_bits, link, BEAT_AXI))
-        res = range(4)
-        # per instance, with the FIFOs it CONSUMES (evaluate(): a FIFO sits in its consumer's SLR)
-        self.u_grp = [s["grp"][r] + fa[r] + fw[r] for r in res]
-        self.u_drain = [s["drain"][r] + (1 if self.chain else G) * fl[r] for r in res]
-        # the chained grp, with the cols hop FIFOs it consumes (= the grp when not chained)
-        sc = tuple(sizes.get("grpc", s["grp"]))[:3] if self.chain else s["grp"]
-        sc = sc[:3] + (module_wire("grpc", sc),)
-        self.u_grpc = [sc[r] + fa[r] + fw[r] + (cols * fl[r] if self.chain else 0) for r in res]
-        self.u_afeed, self.u_wfeed = list(s["afeed"]), list(s["wfeed"])
-        self.u_merge = [s["merge"][r] + cols * f5[r] for r in res]
-        self.u_writer = [s["writer"][r] + f5[r] for r in res]
-        self.w_gd, self.w_ag, self.w_wg = link + HANDSHAKE, afeed_bits + HANDSHAKE, wfeed_bits + HANDSHAKE
-        self.w_dm = self.w_mw = BEAT_AXI + HANDSHAKE
-        self.axi_r, self.axi_w = READ_AXI + AXI_CTRL["read"], BEAT_AXI + AXI_CTRL["write"]
-        self.gf = G // p_w
-
-    # ---- the cost of a counted state: A[a][r] groups with afeed in SLR a and grp in SLR r,
-    # y[s] drains, F[k] the SLR of feeder k (it feeds sorted groups k*gf .. (k+1)*gf - 1, the
-    # groups ordered by their grp's SLR), m and w the merge's and the writer's SLR
-    def feeder_counts(self, x, d=0):
-        rs = [r for r in range(N_SLR) for _ in range(x[r])]
-        if d:                             # a downward chain: group 0 is the highest grp
-            rs = rs[::-1]
-        return [[rs[k * self.gf:(k + 1) * self.gf].count(r) for r in range(N_SLR)] for k in range(self.p_w)]
+    def joins(self, y) -> list:
+        """For each merge, how many of its drains each region holds; y: the drains of each region."""
+        regions = [s for s in REGIONS for _ in range(y[s])]
+        return [[regions[k * self.dm:(k + 1) * self.dm].count(s) for s in REGIONS] for k in range(self.p_out)]
 
     @staticmethod
-    def chain_ends(x, d):
-        """(the head's SLR, the last group's SLR) of a chain through x[r] grps per SLR, direction d."""
-        occ = [r for r in range(N_SLR) if x[r]]
-        return (occ[0], occ[-1]) if not d else (occ[-1], occ[0])
+    def chain_ends(x, d) -> tuple:
+        """The regions of a chain's first and last group."""
+        used = [r for r in REGIONS if x[r]]
+        return (used[-1], used[0]) if d else (used[0], used[-1])
 
-    def cost(self, A, y, F, m, w, d=0):
-        x = [A[0][r] + A[1][r] + A[2][r] for r in range(N_SLR)]
-        na = [sum(A[a]) for a in range(N_SLR)]
+    def shares(self, state) -> tuple:
+        """(for each region its share of every one of RESOURCES, for each boundary the share of its wires)."""
+        A, y, F, m, w, d = state
+        x, na = [sum(A[a][r] for a in REGIONS) for r in REGIONS], [sum(row) for row in A]
         head, last = self.chain_ends(x, d) if self.chain else (None, None)
         fill = []
-        for s_ in range(N_SLR):
-            nf = sum(1 for f in F if f == s_)
-            u = [(x[s_] * self.u_grp[r] if not self.chain else
-                  x[s_] * self.u_grpc[r] + (head == s_) * (self.u_grp[r] - self.u_grpc[r]))
-                 + na[s_] * self.u_afeed[r] + y[s_] * self.u_drain[r]
-                 + nf * self.u_wfeed[r] + (m == s_) * self.u_merge[r] + (w == s_) * self.u_writer[r]
-                 for r in range(4)]
-            c, pl = self.cap[s_], self.plat[s_]
-            fill.append(max((u[r] + pl[r]) / c[r] if c[r] else (0 if u[r] == 0 else 9.9) for r in range(4)))
-        fc = self.feeder_counts(x, d)
-        sll = []
-        for b in range(N_SLR - 1):
-            xl, yl = sum(x[:b + 1]), sum(y[:b + 1])
-            v0 = PLATFORM_SLL[b]
-            if self.chain:                # one hop across b (the chain is monotone), the last grp's drain links
-                v = v0 + self.w_gd * self.cols * (0 < xl < self.G) + self.w_gd * (
-                    (self.cols - yl) if last <= b else yl)
+        for s in REGIONS:
+            n = ((x[s] - (s == head), self.grpc), (s == head, self.grp), (na[s], self.afeed), (y[s], self.drain),
+                 (F.count(s), self.wfeed), (m.count(s), self.merge), (w.count(s), self.writer), (1, self.platform[s]))
+            fill.append([sum(k * u[r] for k, u in n) / self.capacity[s][r] for r in range(len(RESOURCES))])
+        link, beat, cross, feeds = self.link + HANDSHAKE, BEAT_BITS + HANDSHAKE, [], self.feeds(x, d)
+        joins = self.joins(y)
+        for b in range(N_SLR - 1):                           # the boundary between regions b and b + 1
+            below, drains = sum(x[:b + 1]), sum(y[:b + 1])
+            if self.chain:         # one hop of the chain, and the last group's links to the drains
+                v = link * (self.cols * (0 < below < self.G) + (self.cols - drains if last <= b else drains))
             else:
-                v = v0 + self.w_gd * (xl * (self.cols - yl) + (self.G - xl) * yl)
-            v += self.w_ag * sum(A[a][r] for a in range(N_SLR) for r in range(N_SLR) if (a <= b) != (r <= b))
-            for k, f in enumerate(F):
-                v += self.w_wg * (sum(fc[k][b + 1:]) if f <= b else sum(fc[k][:b + 1]))
-            v += self.w_dm * (sum(y[b + 1:]) if m <= b else yl) + self.w_mw * ((m <= b) != (w <= b))
-            v += self.axi_r * (self.m_af * sum(na[b + 1:]) + sum(1 for f in F if f > b)) + self.axi_w * (w > b)
-            sll.append(v)
-        return fill, sll
+                v = link * (below * (self.cols - drains) + (self.G - below) * drains)
+            v += (AFEED_PACK * BEAT_BITS + HANDSHAKE) * sum(A[a][r] for a in REGIONS for r in REGIONS if (a <= b) != (r <= b))
+            v += beat * sum(sum(n[b + 1:]) if f <= b else sum(n[:b + 1]) for n, f in zip(feeds, F))
+            v += beat * sum((sum(n[b + 1:]) if i <= b else sum(n[:b + 1])) + ((i <= b) != (o <= b)) for n, i, o in zip(joins, m, w))
+            v += AXI_WIRES["read"] * (self.masters * sum(na[b + 1:]) + sum(f > b for f in F)) + AXI_WIRES["write"] * sum(o > b for o in w)
+            cross.append((v + PLATFORM_SLL[b]) / SLL_PER_BOUNDARY)
+        for s in range(1, N_SLR - 1):                        # the bits that pass through region s, from below it to above it
+            def pairs(n, k):       # of n[r] things of each region r and k[r] of others, the pairs on opposite sides of s
+                return sum(n[:s]) * sum(k[s + 1:]) + sum(n[s + 1:]) * sum(k[:s])
+            at = [[r == t for r in REGIONS] for t in REGIONS]
+            v = link * (self.cols * (not x[s] and pairs(x, x) > 0) + pairs(at[last], y) if self.chain else pairs(x, y))
+            v += (AFEED_PACK * BEAT_BITS + HANDSHAKE) * sum(pairs(at[a], A[a]) for a in REGIONS)
+            v += beat * (sum(pairs(at[f], n) for n, f in zip(feeds, F))
+                         + sum(pairs(at[i], n) + pairs(at[i], at[o]) for n, i, o in zip(joins, m, w)))
+            v += AXI_WIRES["read"] * (self.masters * pairs(at[HBM_SLR], na) + sum(pairs(at[HBM_SLR], at[f]) for f in F))
+            v += AXI_WIRES["write"] * sum(pairs(at[HBM_SLR], at[o]) for o in w)
+            fill[s][-1] += REGION_ROWS * v / self.capacity[s][-1]
+        return fill, cross
 
-    def score(self, fill, sll):
-        pr = [f / self.fill_max for f in fill] + [v / SLL_PER_BOUNDARY / self.sll_max for v in sll]
-        return (round(max(pr), 4), round(sum(pr), 4))
+    def score(self, state) -> tuple:
+        """(the largest share, the sum of the regions' and the boundaries'): the smaller, the better spread."""
+        fill, cross = self.shares(state)
+        every = [max(f) for f in fill] + cross
+        return round(max(every), 4), round(sum(every), 4)
 
-    def _feeders(self, x, d=0):
-        """Each feeder in the SLR where its own wires (links to its groups + its AXI) are fewest."""
-        out = []
-        for cnt in self.feeder_counts(x, d):
-            best = None
-            for f in range(N_SLR):
-                c = sum(self.w_wg * (sum(cnt[b + 1:]) if f <= b else sum(cnt[:b + 1])) + self.axi_r * (f > b)
-                        for b in range(N_SLR - 1))
-                if best is None or c < best[0]:
-                    best = (c, f)
-            out.append(best[1])
-        return out
+    # ---- the search
+    def near_feeders(self, x, d) -> list:
+        """The region of each weight feeder where its own wires are fewest."""
+        def wires(n, f):
+            return sum((BEAT_BITS + HANDSHAKE) * (sum(n[b + 1:]) if f <= b else sum(n[:b + 1])) + AXI_WIRES["read"] * (f > b)
+                       for b in range(N_SLR - 1))
+        return [min(REGIONS, key=lambda f: (wires(n, f), f)) for n in self.feeds(x, d)]
 
-    def phase1(self, keep=4):
+    def starts(self) -> list:
+        """The best of every split of the groups and of the drains over the regions and every place of the merges, together (and
+        of a single weight feeder), with the writers at the HBM: one state for each way to put the activation feeders of a
+        region's groups beside them or further down, towards the HBM. (The links that pass through a region are left out here;
+        best() counts them.)"""
         import numpy as np
-        X = np.array(_compositions(self.G), dtype=float)
-        Y = np.array(_compositions(self.cols), dtype=float)
-        cap = np.array([self.cap[s] for s in range(N_SLR)], dtype=float)          # (slr, res)
-        ug, ua, ud = (np.array(v, dtype=float) for v in (self.u_grp, self.u_afeed, self.u_drain))
-        uw, um, uwr = (np.array(v, dtype=float) for v in (self.u_wfeed, self.u_merge, self.u_writer))
-        ugc = np.array(self.u_grpc, dtype=float)
-        nx, ny = len(X), len(Y)
-        M = np.arange(3)
-        xl = [X[:, :b + 1].sum(1) for b in range(2)]                                   # grps at or below b
-        yl = [Y[:, :b + 1].sum(1) for b in range(2)]
-        # merge-dependent terms, (ny, 3 merge) per boundary: drain->merge links and merge->writer (writer in SLR0)
-        DM = [self.w_dm * np.where(M[None, :] <= b, (self.cols - yl[b])[:, None], yl[b][:, None])
-              + self.w_mw * ((M <= b) != (0 <= b))[None, :] for b in range(2)]
-        if not (cap > 0).all():           # a resource absent from an SLR: the exact scalar cost decides
-            return [self._fallback_state()]
-        icap = 1.0 / cap
-        cmw = np.zeros((3, 3, 4))                                                       # (merge SLR, slr, res)
-        for m in range(3):
-            cmw[m, m, :] += um * icap[m]
-        cmw[:, 0, :] += uwr * icap[0]                                                    # the writer in SLR0
-        cmw += (np.array([self.plat[s_] for s_ in range(N_SLR)], dtype=float) * icap)[None, :, :]   # the platform
-        cands = []
+        X, Y = np.array(compositions(self.G)), np.array(compositions(self.cols))
+        cap = np.array(self.capacity, float)
+        grp, grpc, drain, afeed, wfeed, merge, writer = (np.array(u, float) for u in (
+            self.grp, self.grpc, self.drain, self.afeed, self.wfeed, self.merge, self.writer))
+        link, beat, wide = self.link + HANDSHAKE, BEAT_BITS + HANDSHAKE, AFEED_PACK * BEAT_BITS + HANDSHAKE
+        one = np.eye(N_SLR)
+        xl, yl = ([Z[:, :b + 1].sum(1) for b in range(N_SLR - 1)] for Z in (X, Y))
+        # the parts of a region's fill and of a boundary's wires that depend on the merge (last axis: the resources)
+        fixed = self.p_out * (one[:, :, None] * merge + one[0][None, :, None] * writer) + np.array(self.platform, float)[None]
+        to_merge = [beat * (np.where(np.arange(N_SLR) <= b, (self.cols - yl[b])[:, None], yl[b][:, None])
+                            + self.p_out * (np.arange(N_SLR) > b)) for b in range(N_SLR - 1)]
+        best = {}
         for d in ((0, 1) if self.chain else (0,)):
-            # the feeders: p_w = 1 tried in each SLR; more feeders where their own wires are fewest
-            if self.p_w > 1:
-                rule = [self._feeders(tuple(int(v) for v in X[i]), d) for i in range(nx)]
-                fcs = [self.feeder_counts(tuple(int(v) for v in X[i]), d) for i in range(nx)]
-                NF = np.array([[sum(1 for f in rule[i] if f == s_) for s_ in range(3)] for i in range(nx)], float)
-                WG = [np.array([sum(self.w_wg * (sum(c[b + 1:]) if f <= b else sum(c[:b + 1])) + self.axi_r * (f > b)
-                                    for f, c in zip(rule[i], fcs[i])) for i in range(nx)]) for b in range(2)]
-                feeds = [(NF, WG, None)]
-            else:
-                feeds = []
-                for f in range(3):
-                    NF = np.zeros((nx, 3)); NF[:, f] = 1
-                    WG = [self.w_wg * (X[:, b + 1:].sum(1) if f <= b else xl[b]) + self.axi_r * (f > b) for b in range(2)]
-                    feeds.append((NF, WG, f))
-            # the grp -> drain wires, (nx, ny) per boundary: all-to-all, or (chain) one hop + the last grp's links
             if self.chain:
-                ends = [self.chain_ends(tuple(int(v) for v in X[i]), d) for i in range(nx)]
-                HD = np.zeros((nx, 3))
-                for i, (h, _) in enumerate(ends):
-                    HD[i, h] = 1
-                SL = np.array([l_ for _, l_ in ends])
-                GD = [(self.w_gd * self.cols * ((xl[b] > 0) & (xl[b] < self.G)))[:, None]
-                      + self.w_gd * np.where((SL <= b)[:, None], (self.cols - yl[b])[None, :], yl[b][None, :])
-                      for b in range(2)]
-                gx, gh = ugc, (HD[:, :, None] * (ug - ugc))
+                head, last = np.array([self.chain_ends(x, d) for x in X]).T
+                groups = X[:, :, None] * grpc + one[head][:, :, None] * (grp - grpc)
+                between = [link * (self.cols * ((xl[b] > 0) & (xl[b] < self.G))[:, None]
+                                   + np.where((last <= b)[:, None], self.cols - yl[b], yl[b])) for b in range(N_SLR - 1)]
             else:
-                GD = [self.w_gd * (xl[b][:, None] * (self.cols - yl[b])[None, :]
-                                   + (self.G - xl[b])[:, None] * yl[b][None, :]) for b in range(2)]
-                gx, gh = ug, 0.0
-            for pol1 in (1, 0):
-                for pol2 in (2, 1, 0):
-                    NA = np.zeros((nx, 3)); NA[:, 0] += X[:, 0]; NA[:, pol1] += X[:, 1]; NA[:, pol2] += X[:, 2]
-                    AG = [sum(X[:, r] for r, a_ in ((1, pol1), (2, pol2)) if (a_ <= b) != (r <= b)) + 0 * X[:, 0]
-                          for b in range(2)]
-                    base_x = X[:, :, None] * gx + gh + NA[:, :, None] * ua                   # (nx, slr, res)
-                    for NF, WG, f in feeds:
-                        # use / capacity, term by term: (x terms) + (drain terms) + (merge, writer)
-                        fr = (((base_x + NF[:, :, None] * uw) * icap)[:, None, None, :, :]
-                              + (Y[:, :, None] * ud * icap)[None, :, None, :, :] + cmw[None, None, :, :, :])
-                        pr = [fr.max(axis=4) / self.fill_max]                                # (nx, ny, m, slr)
-                        for b in range(2):
-                            v = GD[b][:, :, None]
-                            v = v + (self.w_ag * AG[b] + WG[b] + self.axi_r * self.m_af * NA[:, b + 1:].sum(1))[:, None, None]
-                            v = v + DM[b][None, :, :] + self.axi_w * (0 > b) + PLATFORM_SLL[b]
-                            pr.append((v / SLL_PER_BOUNDARY / self.sll_max)[..., None])
-                        pr = np.concatenate(pr, axis=3)
-                        mx, sm = np.round(pr.max(3), 4).ravel(), np.round(pr.sum(3), 4).ravel()
-                        key = mx * 1e6 + sm
-                        top = np.argpartition(key, min(keep, key.size - 1))[:keep] if key.size > keep else np.arange(key.size)
-                        order = top[np.lexsort((sm[top], mx[top]))]
-                        for o in order:
-                            i, rest = divmod(int(o), ny * 3)
-                            j, m = divmod(rest, 3)
-                            x = [int(v) for v in X[i]]
-                            A = [[0] * 3 for _ in range(3)]
-                            A[0][0] = x[0]; A[pol1][1] += x[1]; A[pol2][2] += x[2]
-                            Fs = rule[i] if self.p_w > 1 else [f]
-                            cands.append(((float(mx[o]), float(sm[o])),
-                                          (A, [int(v) for v in Y[j]], list(Fs), m, 0) + ((d,) if self.chain else ())))
-        cands.sort(key=lambda e: e[0])
-        out, seen = [], set()
-        for sc, st in cands:
-            k = json.dumps(st)
-            if k not in seen:
-                seen.add(k); out.append(st)
-            if len(out) == keep:
-                break
-        return out
+                groups = X[:, :, None] * grp
+                between = [link * (xl[b][:, None] * (self.cols - yl[b]) + (self.G - xl[b])[:, None] * yl[b])
+                           for b in range(N_SLR - 1)]
+            places = [[(f,)] * len(X) for f in REGIONS] if self.p_w == 1 else [[tuple(self.near_feeders(x, d)) for x in X]]
+            feeders = []
+            for F in places:       # (the regions, the feeders in each region, their wires over each boundary)
+                n, f = np.array([self.feeds(x, d) for x in X]), np.array(F)
+                feeders.append((F, one[f].sum(1), [(beat * np.where(f <= b, n[:, :, b + 1:].sum(2), n[:, :, :b + 1].sum(2))
+                                                    + AXI_WIRES["read"] * (f > b)).sum(1) for b in range(N_SLR - 1)]))
+            for down in ((0, 1, 2), (0, 1, 1), (0, 1, 0), (0, 0, 2), (0, 0, 1), (0, 0, 0)):       # each region's groups' feeders
+                at = X @ one[list(down)]
+                split = [sum(X[:, r] for r in REGIONS if down[r] <= b < r) + 0 * X[:, 0] for b in range(N_SLR - 1)]
+                for F, n_wfeed, w_wires in feeders:
+                    fill = ((groups + at[:, :, None] * afeed + n_wfeed[:, :, None] * wfeed) / cap)[:, None, None] \
+                        + (Y[:, :, None] * drain / cap)[None, :, None] + (fixed / cap)[None, None]
+                    every = [fill.max(-1)]
+                    for b in range(N_SLR - 1):
+                        v = between[b] + (wide * split[b] + w_wires[b] + AXI_WIRES["read"] * self.masters * at[:, b + 1:].sum(1))[:, None]
+                        every.append(((v[:, :, None] + to_merge[b] + PLATFORM_SLL[b]) / SLL_PER_BOUNDARY)[..., None])
+                    every = np.concatenate(every, -1)
+                    top, total = np.round(every.max(-1), 4).ravel(), np.round(every.sum(-1), 4).ravel()
+                    i = int(np.argmin(top * 1e6 + total))
+                    if down not in best or (top[i], total[i]) < best[down][0]:
+                        xi, yi, m = np.unravel_index(i, every.shape[:3])
+                        A = [[int(X[xi][r]) * (down[r] == a) for r in REGIONS] for a in REGIONS]
+                        best[down] = (top[i], total[i]), (A, [int(v) for v in Y[yi]], list(F[xi]), [int(m)] * self.p_out, [0] * self.p_out, d)
+        return [state for _, state in best.values()]
 
-    def _fallback_state(self):
-        A = [[self.G, 0, 0], [0, 0, 0], [0, 0, 0]]
-        return (A, [self.cols, 0, 0], [0] * self.p_w, 0, 0) + ((0,) if self.chain else ())
+    def moves(self, state):
+        """Every state one step away: a group, a drain, a feeder, a merge or a writer elsewhere."""
+        A, y, F, m, w, d = state
+        cells = [(a, r) for a in REGIONS for r in REGIONS]
+        for a, r in cells:
+            for a2, r2 in cells if A[a][r] else ():
+                if (a2, r2) != (a, r):
+                    B = [row[:] for row in A]
+                    B[a][r] -= 1
+                    B[a2][r2] += 1
+                    yield B, y, F, m, w, d
+        for s in REGIONS:
+            for t in REGIONS:
+                if s != t and y[s]:
+                    z = y[:]
+                    z[s] -= 1
+                    z[t] += 1
+                    yield A, z, F, m, w, d
+        for t in REGIONS:
+            for k in range(len(F)):
+                if F[k] != t:
+                    yield A, y, F[:k] + [t] + F[k + 1:], m, w, d
+            for k in range(self.p_out):
+                if m[k] != t:
+                    yield A, y, F, m[:k] + [t] + m[k + 1:], w, d
+                if w[k] != t:
+                    yield A, y, F, m, w[:k] + [t] + w[k + 1:], d
 
-    def local(self, st):
-        A, y, F, m, w = [list(map(list, st[0])), list(st[1]), list(st[2]), st[3], st[4]]
-        d = st[5] if self.chain else 0          # the chain's direction stays as phase 1 chose it
-        tail = (d,) if self.chain else ()
-        cur = self.score(*self.cost(A, y, F, m, w, d))
-        while True:
-            cand = []
-            for a in range(3):
-                for r in range(3):
-                    if not A[a][r]:
-                        continue
-                    for a2 in range(3):
-                        for r2 in range(3):
-                            if (a2, r2) != (a, r):
-                                cand.append(("A", a, r, a2, r2))
-            cand += [("y", s_, t) for s_ in range(3) for t in range(3) if s_ != t and y[s_]]
-            cand += [("F", k, t) for k in range(len(F)) for t in range(3) if t != F[k]]
-            cand += [("m", t) for t in range(3) if t != m] + [("w", t) for t in range(3) if t != w]
-            best = None
-            for mv in cand:
-                A2, y2, F2, m2, w2 = [r_[:] for r_ in A], y[:], F[:], m, w
-                if mv[0] == "A":
-                    A2[mv[1]][mv[2]] -= 1; A2[mv[3]][mv[4]] += 1
-                elif mv[0] == "y":
-                    y2[mv[1]] -= 1; y2[mv[2]] += 1
-                elif mv[0] == "F":
-                    F2[mv[1]] = mv[2]
-                elif mv[0] == "m":
-                    m2 = mv[1]
-                else:
-                    w2 = mv[1]
-                sc = self.score(*self.cost(A2, y2, F2, m2, w2, d))
-                if sc < cur and (best is None or sc < best[0]):
-                    best = (sc, (A2, y2, F2, m2, w2))
-            if best is None:
-                return cur, (A, y, F, m, w) + tail
-            cur, (A, y, F, m, w) = best
+    def best(self) -> tuple:
+        """The best of the starts, each moved one step at a time as long as that helps."""
+        found = []
+        for i, state in enumerate(self.starts()):
+            score = self.score(state)
+            while True:
+                step = min(((self.score(s), j, s) for j, s in enumerate(self.moves(state))), key=lambda x: x[:2])
+                if step[0] >= score:
+                    break
+                score, state = step[0], step[2]
+            found.append((score, i, state))
+        return min(found, key=lambda x: x[:2])[2]
 
-    def cut_bits(self, st) -> int:
-        """The most FIFO bits that enter one drain (reduce chain: or one group's adders) from other SLRs: what stretches the
-        module's adder paths (target.py CROSSING_PERIOD_NS)."""
-        A, y = st[0], st[1]
-        x = [A[0][r] + A[1][r] + A[2][r] for r in range(N_SLR)]
+    # ---- the floorplan as the rest of FactorFlow uses it
+    def cut_bits(self, state) -> int:
+        """The most link bits that enter one drain (in a chain: the adders of one group) from other regions."""
+        A, y, d = state[0], state[1], state[5]
+        x = [sum(A[a][r] for a in REGIONS) for r in REGIONS]
         if not self.chain:
-            return max((self.G - x[s_]) * self.link for s_ in range(N_SLR) if y[s_])
-        last = self.chain_ends(x, st[5])[1]
+            return max((self.G - x[s]) * self.link for s in REGIONS if y[s])
+        last = self.chain_ends(x, d)[1]
         return max(self.cols * self.link * (max(x) < self.G), self.link * (y[last] < self.cols))
 
-    def best(self, refine=(0.97, 1.45)):
-        """-> {pressure, sum, fill [3], sll [2], state, inside}. A design that needs more of a resource than FAILED_AT of
-        all three SLRs together fails in any floorplan and is not searched."""
-        tot = [(self.G * (self.u_grp[r] + self.u_afeed[r]) if not self.chain else
-                self.u_grp[r] + (self.G - 1) * self.u_grpc[r] + self.G * self.u_afeed[r])
-               + self.cols * self.u_drain[r]
-               + self.p_w * self.u_wfeed[r] + self.u_merge[r] + self.u_writer[r] for r in range(4)]
-        tot = [tot[r] + sum(self.plat[s_][r] for s_ in range(N_SLR)) for r in range(4)]
-        capt = [sum(SITES_U55C[s_][r] for s_ in range(N_SLR)) * FAILED_AT[r] for r in range(3)]
-        lb = max(tot[r] / capt[r] for r in range(3))
-        if lb > 1.0:
-            return {"pressure": round(lb, 4), "bound": True, "inside": False, "fill_total": [
-                round(tot[r] / capt[r], 4) for r in range(3)]}
-        starts = self.phase1()
-        res = [(self.score(*self.cost(*s_)), s_) for s_ in starts]
-        if refine[0] < res[0][0][0] <= refine[1]:
-            res = [self.local(s_) for s_ in starts]
-        res.sort(key=lambda e: e[0])
-        sc, st = res[0]
-        fill, sll = self.cost(*st)
-        return {"pressure": sc[0], "sum": sc[1], "fill": [round(f, 4) for f in fill], "sll": sll,
-                "whole": self.whole(st), "wire": self.wire(st), "bundles": self.bundles,
-                "sll_frac": [round(v / SLL_PER_BOUNDARY, 4) for v in sll], "state": st, "cut_bits": self.cut_bits(st),
-                "inside": sc[0] <= 1.0, "bound": False}
-
-    def use(self, st) -> list:
-        """Kernel use per SLR [LUT, DSP, BRAM, wire] of a counted state (cost()'s terms)."""
-        A, y, F, m, w = st[:5]
-        d = st[5] if self.chain and len(st) > 5 else 0
-        x = [A[0][r] + A[1][r] + A[2][r] for r in range(N_SLR)]
-        na = [sum(A[a]) for a in range(N_SLR)]
-        head, _ = self.chain_ends(x, d) if self.chain else (None, None)
-        return [[(x[s_] * self.u_grp[r] if not self.chain else
-                  x[s_] * self.u_grpc[r] + (head == s_) * (self.u_grp[r] - self.u_grpc[r]))
-                 + na[s_] * self.u_afeed[r] + y[s_] * self.u_drain[r]
-                 + sum(1 for f in F if f == s_) * self.u_wfeed[r] + (m == s_) * self.u_merge[r]
-                 + (w == s_) * self.u_writer[r] for r in range(4)] for s_ in range(N_SLR)]
-
-    def whole(self, st) -> list:
-        """Per SLR, [LUT, DSP, BRAM] of the WHOLE design (kernel + platform) over the SLR's sites."""
-        return whole_fill(self.use(st), self.plat)
-
-    def wire(self, st) -> list:
-        """Per SLR, the WHOLE design's wire demand over WIRE_ENVELOPE."""
-        return wire_demand([u[3] for u in self.use(st)], self.bundles)
-
-    def expand(self, st) -> dict:
-        """A counted state -> {instance: SLR} in the names of the ff_arch.json the shape builds
-        (groups ordered by their grp's SLR, so feeder k's groups k*gf.. are the counted slice; a
-        downward chain numbers them from the top)."""
-        A, y, F, m, w = st[:5]
-        cls = sorted((r, a) for a in range(3) for r in range(3) for _ in range(A[a][r]))
-        if self.chain and st[5]:
-            cls = cls[::-1]
-        asg = {}
-        for g, (r, a) in enumerate(cls):
-            asg[f"afeed{g}"], asg[f"grp{g}"] = a, r
-        ds = [s_ for s_ in range(3) for _ in range(y[s_])]
-        for c, s_ in enumerate(ds):
-            asg[f"drain{c}"] = s_
-        names = ["wfeed"] if self.p_w == 1 else [f"wfeed{f}" for f in range(self.p_w)]
-        for n, f in zip(names, F):
-            asg[n] = f
-        asg["merge"], asg["writer"] = m, w
-        return asg
+    def regions(self, state) -> dict:
+        """{module instance: its region}."""
+        A, y, F, m, w, d = state
+        groups = sorted((r, a) for a in REGIONS for r in REGIONS for _ in range(A[a][r]))[::-1 if d else 1]
+        at = {name: s for g, (r, a) in enumerate(groups) for name, s in ((f"afeed{g}", a), (f"grp{g}", r), (f"wpace{g}", r))}
+        at.update((f"drain{c}", s) for c, s in enumerate(s for s in REGIONS for _ in range(y[s])))
+        at.update((f"wfeed{k}" if self.p_w > 1 else "wfeed", f) for k, f in enumerate(F))
+        at.update((f"{n}{k}" if self.p_out > 1 else n, s) for n, places in (("merge", m), ("writer", w)) for k, s in enumerate(places))
+        return at
 
 
-_PRICE_CACHE = {}
+@functools.lru_cache(maxsize=None)
+def _place(*shape) -> dict:
+    G, cols, p_w, masters, link, sizes, chain, p_out = shape
+    s = Shape(G, cols, p_w, masters, link, dict(sizes), chain, p_out)
+    state = s.best()
+    fill, cross = s.shares(state)
+    return {"state": state, "cut_bits": s.cut_bits(state), "regions": s.regions(state),
+            "fill": [dict(zip(RESOURCES, f)) for f in fill], "crossings": cross}
 
 
-def price_rowsplit(G, cols, p_w, masters, link, sizes, cap=None, chain=False) -> dict:
-    """RowSplitPrice(...).best(), memoised on the shape (FactorFlow prices every legal point)."""
-    k = (G, cols, p_w, masters, link, tuple(sorted((n, tuple(round(v) for v in s)) for n, s in sizes.items())),
-         json.dumps(cap, sort_keys=True) if cap else None) + (("chain",) if chain else ())
-    if k not in _PRICE_CACHE:
-        _PRICE_CACHE[k] = RowSplitPrice(G, cols, p_w, masters, link, sizes, cap, chain=chain).best()
-    return _PRICE_CACHE[k]
+def place(p: dict, wl: dict) -> dict:
+    """The best floorplan of a point: {"regions": {instance: region}, "fill": each region's share of every one of
+    RESOURCES, "crossings": the share of each boundary's wires, "cut_bits": the link bits that enter one drain from other regions}."""
+    sizes = {k: tuple(round(x) for x in v[:3]) for k, v in cost.module_sizes(p, wl).items()}
+    return _place(p["groups"], p["cols"], p["p_w"], p["masters_per_afeed"], link_words(p)[0], tuple(sizes.items()), is_chain(p),
+                  knob(p, "p_out"))
+
+
+# ---------------------------------------------------------------- what the routing asks of the chip
+def routing_of(fp: dict) -> dict:
+    """{resource: used / what the chip has}: of the fullest region, and "crossings" of the fullest boundary. Above 1 the
+    design cannot exist."""
+    return {**{r: max(f[r] for f in fp["fill"]) for r in RESOURCES}, "crossings": max(fp["crossings"])}
+
+
+def wires_of(fp: dict) -> dict:
+    """The shares of the chip's wires that the kernel takes, the shell's apart: of the region that needs most of its own, and
+    of the boundary crossed most."""
+    return {"region wires": max(f["wiring"] - PLATFORM_WIRE[s] / REGION_WIRE for s, f in enumerate(fp["fill"])),
+            "boundary wires": max(c - PLATFORM_SLL[b] / SLL_PER_BOUNDARY for b, c in enumerate(fp["crossings"]))}
+
+
+def unroutable(fp: dict):
+    """None, or what the design needs more of than the chip has."""
+    over = {r: v for r, v in routing_of(fp).items() if v > 1}
+    return ("its best floorplan needs more than a region has: " + ", ".join(f"{r} {v:.0%}" for r, v in over.items())) if over else None

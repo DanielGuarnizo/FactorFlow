@@ -11,10 +11,16 @@ THE OBJECTIVE is part of FactorFlow, not an option: the smallest
 
     execution time  x  share of the board,
 
-the share being the largest, over the board's share_resources (LUT, registers, DSP, BRAM), of
-(design - shell) / device: the vendor shell is there whatever is built. Two designs whose products differ by less
-than MODEL_ERROR count as equal, because the model cannot tell them apart, and the faster one is chosen (then fewer
-LUT, then the key, so the result is deterministic).
+the share being the largest, over everything the board can run out of, of (design - shell) / board: the vendor shell is
+there whatever is built, and the resource that runs out first is the one that limits the board. What it can run out of is
+the board's share_resources (LUT, registers, DSP, BRAM, memory channels) and the wires: of the region that needs most of
+its own, and of the boundary between two regions that is crossed most. Counting the shell too would favour ever larger
+arrays, since a fixed cost weighs less on them; so would adding the resources up instead of taking the largest, since a
+resource hardly used would hide the one that is running out. Two designs whose products differ by less than MODEL_ERROR count as equal, because the model
+cannot tell them apart. Among these the BALANCED one is chosen: the one that gives up the same proportion of time and of
+the board, measured from the fastest and from the smallest of them (rank()). Taking the fastest instead would be a
+preference for time over resources that nobody asked for, and an array that grows while its product stays the same would
+always win.
 
 THE TARGET MODULE (a Python file; its numbers live there, as data)
 
@@ -22,37 +28,31 @@ THE TARGET MODULE (a Python file; its numbers live there, as data)
     params(workload) -> {name: [values]}  the space: the product of the value lists (its "precision" values are
                                           the ones the family can build)
     legal(p, workload) -> None | str      why the generator cannot build point p for this workload; None if it can
-    build(p, workload, board) -> Arch     point p as a FactorFlow architecture, carrying four attributes:
+    build(p, workload, board) -> Arch     point p as a FactorFlow architecture, carrying these attributes:
         .resources     {resource: amount}, e.g. lut, ff, dsp, bram, bundles, shell included
         .clock_mhz     the clock it runs at
         .fixed_cycles  cycles that no level carries (an output tail, the launch and completion of a runtime)
-        .evidence      {feature: tag}: what each feature of the point rests on
+        .wires         optional: {name: share} of the board's wires that the design takes, the shell's apart
+        .refused       optional: None, or why the design cannot exist on the board, which only building it tells
     board(name) -> board                  the board's data (boards/board.py)
   optional
     key(p) -> str                         a short unique name for point p
-    resources(p, workload, board), evidence(p, workload)
-                                          what build() attaches, without building: FactorFlow filters on them first
+    resources(p, workload, board)         what build() attaches, without building: FactorFlow filters on them first
     points(space, workload) -> iterator   the legal points, each once, instead of the whole product
     mapped_layer(p, workload) -> workload the layer FactorFlow maps for point p when the hardware runs a padded one
-    evidence_basis(p, workload) -> {feature: str}   what each evidence tag rests on (which run, which toolchain)
-    spec(p, workload, board, arch, record) -> dict  the full specification of the point, written as ff_arch.json
+    spec(p, workload, board, record, chosen_for) -> dict   the full specification of the point, written as ff_arch.json;
+                                          record: FactorFlow's mapping. chosen_for: the layer the design was chosen for,
+                                          when workload is the one the simulation runs
     describe(p, workload) -> [(name, value)]        the point in words, for SUMMARY.txt
     check_layer(p, workload) -> (workload, str)     the small layer the simulation runs, and the rule that chose it
   for a large space (search.py needs both, or searches point by point)
     structures(space, workload) -> iterator         the legal combinations of the parameters that decide the array
-    grid(q, space, workload, board, failed) -> Grid every point of structure q at once: .points (their number),
-                                          .failed {why: number left out as failed, unless `failed`}, .shape, .time_ms, .resources and
-                                          .ok (arrays that broadcast to .shape), .point(i) (the point at flat index
-                                          i). Its numbers must be build()'s and FactorFlow's latency: the search
-                                          compares them on every point it maps and stops if they differ
+    grid(q, space, workload, board) -> Grid every point of structure q at once: .points (their number), .shape, .time_ms
+                                          and .resources (arrays that broadcast to .shape), .point(i) (the point at flat
+                                          index i). The resources must be build()'s, and the time never more than its:
+                                          the search checks both on every point it builds
     ARRAY                                 the parameters of a structure that give the array's size: the search is
                                           split by them, and the summary shows the best design of each size
-
-EVIDENCE tags, strongest first: "measured" (ran on the board), "cosim" (ran in a simulation of the generated
-hardware), "model" (priced from measurements of other points), "unproven" (nothing measured supports it), "failed"
-(built, and failed: did not route, did not close timing, computed wrong; or beyond what a failure or a measurement of
-others supports, by a rule the target states). A point is as strong as its weakest
-feature. A point with a failed feature is never chosen; unproven ones may be, and are reported as such.
 
 BUDGET: the board's device x its utilisation_target, plus its fixed_limits (e.g. AXI bundles).
 
@@ -79,22 +79,19 @@ from engine import run_engine, resultRecord, timeRecord
 from model import Wart
 
 TARGETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "targets")
-# How far the model's time is from the card's: 0.1 % to 4.8 % over the five designs FactorFlow predicted and the card
-# ran (engineering log F266 - F275: g8c8n128 0.1 %, g4c8free 0.8 %, g64ff 2.9 %, g8c4free 4.8 %, all at their routed
-# clock). Two designs whose objective differs by less are not told apart by the model.
+# How far the model's time is from the card's (tests/factorflow/test_results.py measures it). Two designs whose objective
+# differs by less are not told apart by the model.
 MODEL_ERROR = 0.05
 # {objective: (score of (time in ms, share of the board), the relative difference that counts as equal)}. FactorFlow's
 # choice uses OBJECTIVE; the others exist for diagnose.py only.
 OBJECTIVE = "time x share"
 OBJECTIVES = {OBJECTIVE: (lambda time_ms, share: time_ms * share, MODEL_ERROR),
               "time": (lambda time_ms, share: time_ms * 1.0, 0.0)}
-EVIDENCE = ("measured", "cosim", "model", "unproven", "failed")
-EVIDENCE_RANK = {tag: i for i, tag in enumerate(EVIDENCE)}
 CONV_DIMS = ("M", "C", "P", "Q", "R", "S")
 CONV_EXTRA = {"N": 1, "Pstride": 1, "Qstride": 1, "Rdilation": 1, "Sdilation": 1}
 REQUIRED = ("NAME", "params", "legal", "build", "board")
 # Attributes a target attaches to an architecture that do not change its mapping.
-ANNOTATIONS = ("name", "resources", "clock_mhz", "fixed_cycles", "evidence")
+ANNOTATIONS = ("name", "resources", "clock_mhz", "fixed_cycles", "wires", "refused")
 
 
 class TargetError(Exception):
@@ -176,14 +173,6 @@ def budget_from_board(board, overrides : dict = None, utilisation = None) -> dic
     return budget
 
 
-def weakest(evidence : dict) -> str:
-    """The weakest tag of a point's evidence ("measured" for a point with no features)."""
-    for tag in evidence.values():
-        if tag not in EVIDENCE_RANK:
-            raise TargetError(f"evidence tag {tag!r} is not one of {list(EVIDENCE)}")
-    return max(evidence.values(), key=EVIDENCE_RANK.get, default="measured")
-
-
 def point_key(target, p : dict) -> str:
     if hasattr(target, "key"):
         return target.key(p)
@@ -191,10 +180,15 @@ def point_key(target, p : dict) -> str:
 
 
 # ------------------------------------------------------------------ the objective
+def capacity_of(board) -> dict:
+    """{resource: how much the board has}: the device's, and the ones it has a fixed number of (memory channels)."""
+    return {**(getattr(board, "device", None) or {}), **(getattr(board, "fixed_limits", None) or {})}
+
+
 def shares_of(need : dict, board) -> dict:
-    """{resource: (need - shell) / device} over the board's share_resources (every device resource the design reports
-    if it names none). Works on numbers and on arrays."""
-    device = dict(getattr(board, "device", {}) or {})
+    """{resource: (need - shell) / capacity} over the board's share_resources (every resource of the board the design
+    reports if it names none). Works on numbers and on arrays."""
+    device = capacity_of(board)
     shell = dict(getattr(board, "shell", {}) or {})
     names = [r for r in getattr(board, "share_resources", None) or device if r in need]
     missing = [r for r in names if not device.get(r)]
@@ -203,9 +197,10 @@ def shares_of(need : dict, board) -> dict:
     return {r: (need[r] - shell.get(r, 0)) / device[r] for r in names}
 
 
-def objective_of(need : dict, time_ms : float, board, objective : str = OBJECTIVE) -> dict:
-    """{score, share, binding_resource, shares} of one design: score is what the search minimises."""
-    shares = shares_of(need, board)
+def objective_of(need : dict, time_ms : float, board, objective : str = OBJECTIVE, wires : dict = None) -> dict:
+    """{score, share, binding_resource, shares} of one design: score is what the search minimises. wires: its shares of the
+    board's wires, when they are known."""
+    shares = {**shares_of(need, board), **(wires or {})}
     binding = max(shares, key=lambda r: (shares[r], r))
     if shares[binding] <= 0 or time_ms <= 0:
         raise TargetError(f"the objective is undefined: share {shares[binding]}, time {time_ms} ms")
@@ -213,19 +208,24 @@ def objective_of(need : dict, time_ms : float, board, objective : str = OBJECTIV
             "binding_resource": binding, "shares": shares}
 
 
-def rank_key(entry : dict) -> tuple:
-    """Fastest first; on equal time fewer LUT, then the key (rounded to a thousandth of a
-    cycle at 1 MHz, so float noise cannot split a tie)."""
-    return (round(entry["time_ms"], 9), entry["resources"].get("lut", 0), entry["key"])
+def imbalance(entry : dict, time_ms : float, share : float) -> float:
+    """What a design gives up at most: its time over the time `time_ms` of the fastest design it is compared with, or its
+    share of the board over the share of the smallest, whichever is larger (1 = nothing)."""
+    return max(entry["time_ms"] / time_ms, entry["share"] / share)
 
 
 def rank(entries : list, objective : str = OBJECTIVE) -> list:
     """The entries, best first, each given its "rank" (1 = chosen) and "equal" (its score is within the objective's
-    tie of the best): the equal ones by rank_key(), the fastest first, then the others by score."""
+    tie of the best): the equal ones by imbalance(), the balanced one first, then the others by score. Equal values are
+    split by score, then by what they use of all the resources together, then by key (rounded, so float noise cannot
+    split a tie)."""
     if not entries:
         return []
     limit = min(e["score"] for e in entries) * (1 + OBJECTIVES[objective][1])
-    out = sorted(entries, key=lambda e: (0, *rank_key(e)) if e["score"] <= limit else (1, e["score"], *rank_key(e)))
+    equal = [e for e in entries if e["score"] <= limit]
+    fastest, smallest = min(e["time_ms"] for e in equal), min(e["share"] for e in equal)
+    out = sorted(entries, key=lambda e: (*((0, round(imbalance(e, fastest, smallest), 9)) if e["score"] <= limit else (1, 0)),
+                                         round(e["score"], 9), round(sum(e["shares"].values()), 9), e["key"]))
     for i, entry in enumerate(out):
         entry["rank"], entry["equal"] = i + 1, entry["score"] <= limit
     return out
@@ -279,45 +279,25 @@ def quiet_settings(**wanted):
 
 
 # ------------------------------------------------------------------ one point
-def evidence_of(target, p : dict, workload : dict, board) -> dict:
-    """The point's evidence, its tags checked."""
-    ev = dict(target.evidence(p, workload) if hasattr(target, "evidence") else target.build(p, workload, board).evidence)
-    bad = {f: tag for f, tag in ev.items() if tag not in EVIDENCE_RANK}
-    if bad:
-        raise TargetError(f"{point_key(target, p)}: evidence tags {bad} are not among {list(EVIDENCE)}")
-    return ev
-
-
 def over_budget(need : dict, budget : dict) -> list:
     return sorted(r for r in need if r in budget and need[r] > budget[r])
 
 
-def refusal(ev : dict, evidence_min : str = "unproven"):
-    """None, or why a point with this evidence cannot be chosen: (status, reason). evidence_min "failed" refuses
-    nothing (diagnose.py: to look at a design that failed)."""
-    if evidence_min == "failed":
-        return None
-    failed = sorted(f for f, tag in ev.items() if tag == "failed")
-    if failed:
-        return "failed", "failed: " + ", ".join(failed)
-    weak = sorted(f for f, tag in ev.items() if EVIDENCE_RANK[tag] > EVIDENCE_RANK[evidence_min])
-    return ("below evidence", f"below {evidence_min}: " + ", ".join(weak)) if weak else None
-
-
-def evaluate(target, p : dict, workload : dict, board, memos : dict, objective : str = OBJECTIVE, ev : dict = None) -> dict:
+def evaluate(target, p : dict, workload : dict, board, memos : dict, objective : str = OBJECTIVE) -> dict | str:
     """Point p built, mapped by FactorFlow and priced: {key, params, time_ms, cycles, latency_cycles, fixed_cycles,
-    clock_mhz, resources, evidence, weakest_evidence, score, share, ..., record (FactorFlow's mapping)}. `memos` keeps the
-    mappings of identical architectures (they differ only in what changes resources, clock, fixed cycles or evidence)."""
+    clock_mhz, resources, score, share, ..., record (FactorFlow's mapping)}, or why the board can't hold it. `memos` keeps
+    the mappings of identical architectures (they differ only in what changes resources, clock or fixed cycles)."""
     key = point_key(target, p)
     arch = target.build(p, workload, board)
     arch.name = key
-    for attr in ("resources", "clock_mhz", "fixed_cycles", "evidence"):
+    for attr in ("resources", "clock_mhz", "fixed_cycles"):
         if not hasattr(arch, attr):
             raise TargetError(f"{key}: build() returned an architecture without .{attr}")
-    need = dict(target.resources(p, workload, board)) if hasattr(target, "resources") else dict(arch.resources)
-    if dict(arch.resources) != need or (ev is not None and dict(arch.evidence) != ev):
-        raise TargetError(f"{key}: the target's resources()/evidence() disagree with what build() attaches: "
-                          f"{need} vs {dict(arch.resources)}, {ev} vs {dict(arch.evidence)}")
+    if getattr(arch, "refused", None):
+        return arch.refused
+    need = dict(arch.resources)
+    if hasattr(target, "resources") and dict(target.resources(p, workload, board)) != need:
+        raise TargetError(f"{key}: the target's resources() disagree with what build() attaches: {need}")
     layer = target.mapped_layer(p, workload) if hasattr(target, "mapped_layer") else workload
     comp, memo = memos.setdefault(tuple(sorted(layer.items())), (Shape(**layer), {}))
     coupling = getattr(target, "COUPLING", conv_coupling_with_stride_and_batches)
@@ -325,8 +305,7 @@ def evaluate(target, p : dict, workload : dict, board, memos : dict, objective :
     t = timeRecord(arch, rec["latency"])
     return {"key": key, "params": p, "time_ms": t["time_ms"], "cycles": t["cycles"], "latency_cycles": rec["latency"],
             "fixed_cycles": t["fixed_cycles"], "clock_mhz": t["clock_mhz"], "resources": need,
-            "evidence": dict(arch.evidence), "weakest_evidence": weakest(arch.evidence),
-            **objective_of(need, t["time_ms"], board, objective), "record": rec, "reused": reused}
+            **objective_of(need, t["time_ms"], board, objective, getattr(arch, "wires", None)), "record": rec, "reused": reused}
 
 
 def mapper_settings():
@@ -334,16 +313,14 @@ def mapper_settings():
     return quiet_settings(MULTITHREADED = False, VERBOSE = False, OBJECTIVE = "latency")
 
 
-def explore(target, workload : dict, board, budget : dict, evidence_min : str = "unproven", space : dict = None,
-            objective : str = OBJECTIVE) -> dict:
-    """The reference search: every point of the space, one after the other, each legal, not failed, supported at least by
-    `evidence_min`, within `budget`, then mapped; {"ranking", "counts", "excluded"}. search.py returns the same choice
-    without visiting every point; a target without structures() and grid() is searched here."""
+def explore(target, workload : dict, board, budget : dict, space : dict = None, objective : str = OBJECTIVE) -> dict:
+    """The reference search: every point of the space, one after the other, each legal, within `budget`, then built and
+    mapped; {"ranking", "counts", "excluded"}. search.py returns the same choice without visiting every point; a target
+    without structures() and grid() is searched here."""
     space = space or target_params(target, workload)
     visit = (target.points(space, workload) if hasattr(target, "points") else
              (dict(zip(space, values)) for values in itertools.product(*space.values())))
-    counts = {"points": 0, "illegal": 0, "failed": 0, "below evidence": 0, "over budget": 0, "mapped": 0,
-              "architectures mapped": 0}
+    counts = {"points": 0, "illegal": 0, "over budget": 0, "refused": 0, "mapped": 0, "architectures mapped": 0}
     excluded = {}
     ranking, memos = [], {}
 
@@ -359,18 +336,16 @@ def explore(target, workload : dict, board, budget : dict, evidence_min : str = 
             if why:
                 drop("illegal", why)
                 continue
-            ev = evidence_of(target, p, workload, board)
-            no = refusal(ev, evidence_min)
-            if no:
-                drop(*no)
-                continue
             need = (target.resources(p, workload, board) if hasattr(target, "resources")
                     else target.build(p, workload, board).resources)
             over = over_budget(need, budget)
             if over:
                 drop("over budget", "over budget: " + ", ".join(over))
                 continue
-            entry = evaluate(target, p, workload, board, memos, objective, ev)
+            entry = evaluate(target, p, workload, board, memos, objective)
+            if isinstance(entry, str):
+                drop("refused", entry)
+                continue
             counts["mapped"] += 1
             counts["architectures mapped"] += not entry.pop("reused")
             ranking.append(entry)

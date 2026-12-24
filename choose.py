@@ -4,7 +4,7 @@ accelerator, in one folder:
 
     ff_arch.json         the full specification of the accelerator: all the next step reads
     check/ff_arch.json   the same accelerator on a small layer, for the simulation that checks the generated hardware
-    SUMMARY.txt          the choice in words: the design, its time and resources, what it rests on, the runner-ups
+    SUMMARY.txt          the choice in words: the design, its time and resources, why it won, the runner-ups
     search.json          the search: the space, how many points were excluded and why, the designs that count as equal
 
 `provenance` in both ff_arch.json says who made the file: kind "choice" is FactorFlow's own choice (main_cli.py),
@@ -18,13 +18,14 @@ import itertools
 import json
 import os
 
-from design_space import (CONV_DIMS, CONV_EXTRA, MODEL_ERROR, OBJECTIVE, OBJECTIVES, TargetError, budget_from_board,
+from design_space import (CONV_DIMS, CONV_EXTRA, MODEL_ERROR, OBJECTIVE, OBJECTIVES,
+                          TargetError, budget_from_board, capacity_of, imbalance,
                           load_target, parse_layer, rank, target_names, target_params)
 from search import search
 
 FILES = ("ff_arch.json", os.path.join("check", "ff_arch.json"), "SUMMARY.txt", "search.json")
 CONFIG_KEYS = ("workload", "precision", "board")
-NAMES = {"lut": "LUT", "ff": "registers", "bram": "BRAM", "dsp": "DSP", "bundles": "AXI bundles", "uram": "URAM"}
+NAMES = {"lut": "LUT", "ff": "registers", "bram": "BRAM", "dsp": "DSP", "bundles": "channels", "uram": "URAM"}
 EQUAL_LISTED = 50              # equal designs search.json lists
 
 
@@ -75,8 +76,8 @@ def why_nothing(target, wl: dict, board, budget: dict, result: dict, space: dict
     return f"the {target.NAME} family cannot build this layer: {why.most_common(1)[0][0] if why else 'empty space'}"
 
 
-def choose(cfg: dict, out: str, *, target: str = None, objective: str = OBJECTIVE, evidence_min: str = "unproven",
-           budget: dict = None, utilisation: float = None, pin=None, provenance: dict = None, workers: int = None,
+def choose(cfg: dict, out: str, *, target: str = None, objective: str = OBJECTIVE, budget: dict = None,
+           utilisation: float = None, pin=None, provenance: dict = None, workers: int = None,
            say=print) -> dict:
     """Search, write the four files into `out`, return the chosen entry. Everything after `out` belongs to diagnose.py:
     main_cli.py passes none of it."""
@@ -100,7 +101,7 @@ def choose(cfg: dict, out: str, *, target: str = None, objective: str = OBJECTIV
             raise TargetError(str(e).strip('"'))
         limits = budget_from_board(board, budget, utilisation)
         say(f"Searching the {t.NAME} family for {layer_text(wl)}, {cfg['precision']}, on {cfg['board']}")
-        r = search(t, wl, board, limits, evidence_min, space, objective, workers, say)
+        r = search(t, wl, board, limits, space, objective, workers, say)
         if not r["ranking"]:
             refusals.append(why_nothing(t, wl, board, limits, r, space))
             continue
@@ -117,22 +118,17 @@ def choose(cfg: dict, out: str, *, target: str = None, objective: str = OBJECTIV
     prov = {"tool": "FactorFlow", "kind": "choice", **(provenance or {}),
             "request": {"workload": {k: v for k, v in wl.items() if k in CONV_DIMS or v != 1},
                         "precision": cfg["precision"], "board": cfg["board"]},
-            "objective": objective, "equal_within": OBJECTIVES[objective][1], "budget": won["budget"],
+            "objective": objective, "equal_within": OBJECTIVES[objective][1], "among_equals": "balanced", "budget": won["budget"],
             "searched": {"legal_points": won["counts"]["points"], "designs_equal_to_the_best": len(ranking)}}
     os.makedirs(out, exist_ok=True)
     rule = small = None
     if hasattr(t, "spec"):
-        spec = t.spec(p, wl, board, t.build(p, wl, board), best["record"])
-        write_json(os.path.join(out, "ff_arch.json"), {**spec, "provenance": prov})
+        write_json(os.path.join(out, "ff_arch.json"), {**t.spec(p, wl, board, best["record"]), "provenance": prov})
         if hasattr(t, "check_layer"):
             small, rule = t.check_layer(p, wl)
-            cs = t.spec(p, small, board)
-            for k in ("floorplan", "evidence", "evidence_basis"):       # the accelerator's, not the small layer's
-                if k in spec["predicted"]:
-                    cs["predicted"][k] = spec["predicted"][k]
             os.makedirs(os.path.join(out, "check"), exist_ok=True)
             write_json(os.path.join(out, "check", "ff_arch.json"),
-                       {**cs, "provenance": {**prov, "check": {"of": layer_text(wl), "rule": rule}}})
+                       {**t.spec(p, small, board, chosen_for=wl), "provenance": {**prov, "check": {"of": layer_text(wl), "rule": rule}}})
     write_json(os.path.join(out, "search.json"),
                {**prov, "space": won["space"], "counts": won["counts"], "excluded": won["excluded"],
                 "equal_designs": [row(e) for e in ranking[:EQUAL_LISTED]],
@@ -149,7 +145,7 @@ def row(e: dict) -> dict:
     return {"key": e["key"], "time_ms": round(e["time_ms"], 6), "cycles": round(e["cycles"], 1),
             "clock_mhz": e["clock_mhz"], "share": round(e["share"], 6), "binding_resource": e["binding_resource"],
             "time_x_share": round(e["time_ms"] * e["share"], 6), "resources": e["resources"],
-            "weakest_evidence": e["weakest_evidence"], "params": e["params"]}
+            "params": e["params"]}
 
 
 def write_json(path: str, obj) -> None:
@@ -168,17 +164,17 @@ def table(head: list, rows: list) -> list:
 def design_row(name: str, e: dict) -> list:
     r = e["resources"]
     return [name, f"{e['time_ms']:.4f}", f"{e['share']:.1%}", f"{e['time_ms'] * e['share']:.4f}", f"{e['clock_mhz']:g}",
-            *(f"{r[k]:,}" if k in r else "-" for k in ("lut", "ff", "bram", "dsp"))]
+            *(f"{r[k]:,}" if k in r else "-" for k in ("lut", "ff", "bram", "dsp", "bundles"))]
 
 
-HEAD = ["", "time [ms]", "share", "time x share", "MHz", "LUT", "registers", "BRAM", "DSP"]
+HEAD = ["", "time [ms]", "share", "time x share", "MHz", "LUT", "registers", "BRAM", "DSP", "channels"]
 
 
 def summary(cfg: dict, prov: dict, won: dict, ranking: list, small, rule) -> str:
     """The choice in words (SUMMARY.txt)."""
     t, board, best = won["target"], won["board"], ranking[0]
     wl, p, need = cfg["workload"], best["params"], best["resources"]
-    device, shell = board.device, getattr(board, "shell", {})
+    device, shell = capacity_of(board), getattr(board, "shell", {})
     out = []
     if prov["kind"] != "choice":
         out += ["DIAGNOSTIC RUN: this is NOT FactorFlow's choice. Imposed: " + json.dumps(prov["imposed"]), ""]
@@ -191,43 +187,34 @@ def summary(cfg: dict, prov: dict, won: dict, ranking: list, small, rule) -> str
     out += ["", "Predicted time",
             f"  {best['time_ms']:.4f} ms = {best['cycles']:,.0f} cycles at {best['clock_mhz']:g} MHz "
             f"({best['latency_cycles']:,.0f} of the mapping + {best['fixed_cycles']:,.0f} outside it)", "",
-            "Predicted resources (whole device, the vendor shell included; share = (design - shell) / device)"]
-    out += table(["", "design", "shell", "device", "share"],
-                 [[NAMES.get(r, r), f"{need[r]:,}", f"{shell.get(r, 0):,}", f"{device[r]:,}",
+            "Predicted resources (whole device, the vendor shell included; share = (design - shell) / board)"]
+    out += table(["", "design", "shell", "board", "share"],
+                 [[NAMES.get(r, r), *((f"{need[r]:,}", f"{shell.get(r, 0):,}", f"{device[r]:,}") if r in need else ("", "", "")),
                    f"{s:.1%}" + (" <- the share of the board" if r == best["binding_resource"] else "")]
                   for r, s in best["shares"].items()])
-    fp = t.floorplan_price(p, wl) if hasattr(t, "floorplan_price") else None
-    if fp and not fp.get("bound"):
-        out += ["  floorplan, whole design per region (SLR): " + "; ".join(
-            f"SLR{i} LUT {w[0]:.1%} DSP {w[1]:.1%} BRAM {w[2]:.1%} wire {x:.1%} of its limit"
-            for i, (w, x) in enumerate(zip(fp["whole"], fp["wire"]))) +
-            f"; worst pressure {fp['pressure']:.3f} of what has routed (1 = the limit)"]
-    basis = t.evidence_basis(p, wl) if hasattr(t, "evidence_basis") else {}
-    out += ["", "What each parameter rests on (measured: ran on the card; cosim: simulated; model: priced from other "
-                "designs; unproven: never built; in full: ff_arch.json, predicted.evidence_basis)"]
-    n = max(map(len, best["evidence"]))
-    out += [f"  {k.ljust(n)}  {tag.ljust(8)}  {basis.get(k, '')[:150]}".rstrip() for k, tag in best["evidence"].items()]
     # ---- why it won
     low = min(ranking, key=lambda e: (e["score"], e["key"]))
     tie = OBJECTIVES[prov["objective"]][1]
     c = won["counts"]
     out += ["", "Why this design"]
+    fast, small_share = min(e["time_ms"] for e in ranking), min(e["share"] for e in ranking)
     if prov["objective"] == OBJECTIVE:
         out += [f"  The objective is the smallest time x share of the board. Of {c['points']:,} designs that can be generated, the",
                 f"  smallest product is {low['score']:.4f} ({low['key']}).",
-                f"  {len(ranking):,} buildable design(s) are within {tie:.0%} of it: that is the model's own error on the card, so they count "
-                "as equal,", "  and the fastest of them is chosen (then the one with fewer LUTs)."]
+                f"  {len(ranking):,} design(s) are within {tie:.0%} of it: that is the model's own error on the card, so they count as equal.",
+                f"  The balanced one is chosen, which gives up the same proportion of time and of the board: {best['time_ms'] / fast:.2f} times the time of",
+                f"  the fastest of them ({fast:.4f} ms) and {best['share'] / small_share:.2f} times the share of the smallest ({small_share:.1%})."]
     else:
         out += [f"  The objective is {prov['objective']}: the smallest of {c['points']:,} designs that can be generated."]
     rows = [design_row("chosen: " + best["key"], best)]
     if low is not best:
         rows.append(design_row("smallest product: " + low["key"], low))
     seen = {tuple(best["params"].get(k) for k in getattr(t, "ARRAY", best["params"]))}
-    for e in ranking[1:]:                             # the equal designs of another array size, the fastest of each
+    for e in ranking[1:]:                             # the equal designs of another array size, the most balanced of each
         a = tuple(e["params"].get(k) for k in getattr(t, "ARRAY", e["params"]))
         if a not in seen and len(rows) < 8:
             seen.add(a)
-            rows.append(design_row("equal, slower: " + e["key"], e))
+            rows.append(design_row("equal: " + e["key"], e))
     out += table(HEAD, rows)
     if won["arrays"]:
         out += ["", "The smallest time x share of each array size (best sizes first)"]

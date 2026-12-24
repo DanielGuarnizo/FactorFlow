@@ -201,35 +201,38 @@ the repository around it.
 |---|---|
 | `ff_arch.json` | the full specification of the accelerator (`targets/rowsplit/README.md` documents every field): all the next step reads |
 | `check/ff_arch.json` | the same accelerator on a small layer, for the simulation that checks the generated hardware |
-| `SUMMARY.txt` | the choice in words: architecture, time, the four resources, what each parameter rests on, the runner-ups, why it won |
+| `SUMMARY.txt` | the choice in words: architecture, time, resources, the runner-ups, why it won |
 | `search.json` | the search: the space, how many points were excluded and why, the designs that count as equal, the best of each array size |
 
 `provenance` in both `ff_arch.json` says who made it: `kind` is `choice` for this command.
 
+### What it knows
+
+The structure of the hardware, the board's physical description, and what the technology and each hardware block cost. It
+doesn't know which designs were built or run, and never prefers or forbids one because of them.
+
 ### The objective
 
-FactorFlow minimises **execution time x share of the board**. The share is the largest, over LUT, registers, DSP and
-BRAM, of `(design - shell) / device`: the vendor shell is there whatever is built. The model's time is within 0.1 % to
-4.8 % of the card's on the five designs that ran, so two designs whose products differ by less than 5 % count as equal,
-and the faster one is chosen (then fewer LUTs, then the name: the result is deterministic). The objective is part of
-FactorFlow, not an option.
+FactorFlow minimises **execution time x share of the board**. The share is the largest, over LUT, registers, DSP, BRAM and
+memory channels, of `(design - shell) / board`: the vendor's shell is there whatever is built. Designs whose products differ by
+less than 5 %, the error of the models, count as equal; the balanced one is chosen, which gives up the same proportion of time
+and of the board. The objective is part of FactorFlow, not an option. `design_space.py` gives the reasons.
 
 ### The search
 
-It is exact, and takes less than half a minute on the layers below. The target gives the time and the
-resources of all the points of a structure at once, so the objective of **every** point is computed. Only what the
-objective does not need is saved: the floorplan and FactorFlow's mapping run are done for the points in order of their
-objective, up to the first one beyond the tie window of the best buildable design. `search.py` states the argument, and
-`tests/factorflow/test_search.py` compares it with the search that visits every point. The number of processes (at most
-32, niced) never changes the result.
+It is exact: every legal point's objective is computed. The target gives the resources of all the points of a structure at once,
+and the time each takes at best. The floorplan, the clock that follows from it and FactorFlow's mapping run are done for the
+points in order of their objective, up to the first one beyond the tie window of the best design built. `search.py` states the
+argument, and `tests/factorflow/test_search.py` compares it with the search that visits every point. The number of processes (at
+most 32, niced) never changes the result.
 
-| layer (M,C,P,Q,R,S) | designs that can be generated | time |
+| layer (M,C,P,Q,R,S) | designs that can be generated | whole command |
 |---|---|---|
-| 64,64,56,56,3,3 | 18.0 M | 19 s |
-| 128,128,28,28,3,3 | 18.3 M | 25 s |
-| 512,512,7,7,3,3 | 241.1 M | 16 s |
+| 64,64,56,56,3,3 | 111.5 M | 27 s |
+| 128,128,28,28,3,3 | 156.9 M | 25 s |
+| 512,512,7,7,3,3 | 193.1 M | 54 s |
 
-Whole command, 32 processes on a 64-thread machine with a load of 50; peak memory 0.5 GiB over all processes.
+(32 processes on a 64-thread machine with a load of about 35.)
 
 ### Where things are
 
@@ -238,22 +241,19 @@ Whole command, 32 processes on a 64-thread machine with a load of 50; peak memor
 | `main_cli.py` | the command above |
 | `choose.py` | reads the config, runs the search, writes the output |
 | `search.py` | the search, over worker processes |
-| `design_space.py` | what a hardware family must define, the objective, the budget, the evidence rules, one design's evaluation |
-| `targets/<name>/` | one hardware family each: its parameters, limits, and models of cycles, resources and routing |
-| `boards/` | one board each: capacities, shell, per-SLR limits |
+| `design_space.py` | what a hardware family must define, the objective, the budget, one design's evaluation |
+| `targets/<name>/` | one hardware family each: its parameters, limits, and models of cycles, resources, clock and routing |
+| `boards/` | one board each: what the chip has, region by region, and what the shell takes |
 | `diagnose.py` | pinned and filtered searches, for tests and diagnostics |
 | `mapper_cli.py`, `main.py` | FactorFlow's original use: one computation on one architecture |
 
 A family is a **target**: a parameter space, with what can be built and what every point costs on a board. To add one,
-define what `design_space.py` lists in `targets/<name>/target.py`; `main_cli.py` searches every family there is. Every
-feature of a design carries its **evidence**: `measured` (ran on the board), `cosim` (ran in simulation of the generated
-hardware), `model` (priced from other measurements), `unproven` (no measurement supports it) or `failed` (built and
-failed, or beyond a limit that a failure or a measurement sets). A design with a failed feature is never chosen.
+define what `design_space.py` lists in `targets/<name>/target.py`; `main_cli.py` searches every family there is.
 
 ### Tests and diagnostics
 
-`diagnose.py` runs the same search with something imposed on it: a pinned parameter, a smaller budget, a minimum of
-evidence, time alone as the objective. Its output is marked `"kind": "diagnostic"` with everything imposed, so it can't be
+`diagnose.py` runs the same search with something imposed on it: a pinned parameter, a smaller budget, time
+alone as the objective. Its output is marked `"kind": "diagnostic"` with everything imposed, so it can't be
 mistaken for FactorFlow's choice, and it refuses to overwrite one.
 
 ```bash
