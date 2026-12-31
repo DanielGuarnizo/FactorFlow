@@ -6,7 +6,7 @@
                                   parameter gives one point
     --budget name=amount[,...]    resources that replace the board's budget, e.g. lut=671350,bram=1382
     --utilisation FRACTION        the fraction of the device that replaces the board's
-    --objective NAME              "time x share" (FactorFlow's, the default) or "time"
+    --objective NAME              "time / free board" (FactorFlow's, the default) or "time"
     --target NAME|FILE            one hardware family of targets/, or a target file, instead of all of them
     --workers N                   processes; it never changes the result
 

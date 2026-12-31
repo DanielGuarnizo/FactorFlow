@@ -9,18 +9,26 @@ filtered searches, for tests and diagnostics).
 
 THE OBJECTIVE is part of FactorFlow, not an option: the smallest
 
-    execution time  x  share of the board,
+    execution time  /  free part of the board,
 
-the share being the largest, over everything the board can run out of, of (design - shell) / board: the vendor shell is
-there whatever is built, and the resource that runs out first is the one that limits the board. What it can run out of is
-the board's share_resources (LUT, registers, DSP, BRAM, memory channels) and the wires: of the region that needs most of
-its own, and of the boundary between two regions that is crossed most. Counting the shell too would favour ever larger
-arrays, since a fixed cost weighs less on them; so would adding the resources up instead of taking the largest, since a
-resource hardly used would hide the one that is running out. Two designs whose products differ by less than MODEL_ERROR count as equal, because the model
-cannot tell them apart. Among these the BALANCED one is chosen: the one that gives up the same proportion of time and of
-the board, measured from the fastest and from the smallest of them (rank()). Taking the fastest instead would be a
-preference for time over resources that nobody asked for, and an array that grows while its product stays the same would
-always win.
+which is the largest speed x free board. The time is the whole time the user waits, the host's start included. The free part is
+what the design leaves of the board, 1 - its share. The share is the largest, over everything the board can run out of, of what
+the whole design takes of it, the vendor's shell included, against what a design can use of it: a chip is full before its last
+LUT is taken, and the board says at which part (usable, boards/board.py). What it can run out of is the board's share_resources
+(LUT, registers, DSP, BRAM, memory channels) and the wires: of the region that needs most of its own, and of the boundary between
+two regions that is crossed most. Adding the resources up instead of taking the largest would let a resource hardly used hide the
+one that is running out.
+
+Why a product of two gains. Each aim is a gain with a zero of its own: a design that never ends has no speed, and one that takes
+all it can use saves no board. The product is zero at both ends, and between them it treats the two alike: 1% more speed is worth
+1% more free board. It needs no weight, and no unit or reference design either: they would only multiply it, for every design.
+
+Why it gives every layer one best size. An array n times as large is about n times as fast, W/n, and takes about n times the
+board, u n. With T0 the start and A what the shell leaves of the board, (A - u n) / (T0 + W/n) is largest at
+n = (W / T0) (sqrt(1 + A T0 / (W u)) - 1). For a layer so long that the start doesn't count this is n = A / (2 u), half of what the
+shell leaves, and for a shorter layer it is less. The usual product time x share has no size of its own: without the start and
+the shell it is W u for every n, so these two would decide the size alone, and for a long layer the largest array that fits would
+be as good as any: nothing would be saved.
 
 THE TARGET MODULE (a Python file; its numbers live there, as data)
 
@@ -32,7 +40,7 @@ THE TARGET MODULE (a Python file; its numbers live there, as data)
         .resources     {resource: amount}, e.g. lut, ff, dsp, bram, bundles, shell included
         .clock_mhz     the clock it runs at
         .fixed_cycles  cycles that no level carries (an output tail, the launch and completion of a runtime)
-        .wires         optional: {name: share} of the board's wires that the design takes, the shell's apart
+        .wires         optional: {name: share} of the board's wires that are taken, the shell's included
         .refused       optional: None, or why the design cannot exist on the board, which only building it tells
     board(name) -> board                  the board's data (boards/board.py)
   optional
@@ -50,11 +58,13 @@ THE TARGET MODULE (a Python file; its numbers live there, as data)
     grid(q, space, workload, board) -> Grid every point of structure q at once: .points (their number), .shape, .time_ms
                                           and .resources (arrays that broadcast to .shape), .point(i) (the point at flat
                                           index i). The resources must be build()'s, and the time never more than its:
-                                          the search checks both on every point it builds
+                                          the search checks both on every point it builds. Optional: .wires, a share of the
+                                          wires that none of its floorplans goes below
     ARRAY                                 the parameters of a structure that give the array's size: the search is
                                           split by them, and the summary shows the best design of each size
+    arrays(space, workload) -> [{name: value}]      optional: the sizes to search, instead of every combination of their values
 
-BUDGET: the board's device x its utilisation_target, plus its fixed_limits (e.g. AXI bundles).
+BUDGET: what a design can use of the board's device, plus its fixed_limits (e.g. AXI bundles).
 
 TIME of a point: (latency + fixed_cycles) / clock_mhz, FactorFlow's latency for the point's architecture plus its
 fixed cycles, at its clock.
@@ -73,20 +83,26 @@ import pickle
 import sys
 import time
 
+import numpy as np
+
 from settings import Settings
 from computations import Shape, conv_coupling_with_stride_and_batches
 from engine import run_engine, resultRecord, timeRecord
 from model import Wart
 
 TARGETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "targets")
-# How far the model's time is from the card's (tests/factorflow/test_results.py measures it). Two designs whose objective
-# differs by less are not told apart by the model.
-MODEL_ERROR = 0.05
-# {objective: (score of (time in ms, share of the board), the relative difference that counts as equal)}. FactorFlow's
-# choice uses OBJECTIVE; the others exist for diagnose.py only.
-OBJECTIVE = "time x share"
-OBJECTIVES = {OBJECTIVE: (lambda time_ms, share: time_ms * share, MODEL_ERROR),
-              "time": (lambda time_ms, share: time_ms * 1.0, 0.0)}
+
+
+def time_per_free_board(time_ms, share):
+    """The objective, on numbers and on arrays. Infinite for a design that leaves nothing of what it can use."""
+    with np.errstate(divide="ignore"):
+        return np.divide(time_ms, np.maximum(1 - share, 0.0))
+
+
+# {objective: score of (time in ms, share of the board)}. FactorFlow's choice uses OBJECTIVE; the others exist for
+# diagnose.py only.
+OBJECTIVE = "time / free board"
+OBJECTIVES = {OBJECTIVE: time_per_free_board, "time": lambda time_ms, share: time_ms * 1.0}
 CONV_DIMS = ("M", "C", "P", "Q", "R", "S")
 CONV_EXTRA = {"N": 1, "Pstride": 1, "Qstride": 1, "Rdilation": 1, "Sdilation": 1}
 REQUIRED = ("NAME", "params", "legal", "build", "board")
@@ -159,15 +175,9 @@ def target_params(target, workload : dict) -> dict:
 
 
 def budget_from_board(board, overrides : dict = None, utilisation = None) -> dict:
-    """The whole device times the board's utilisation target, plus its fixed limits,
-    then the overrides. `utilisation` replaces the board's target if given."""
-    device = dict(getattr(board, "device", {}) or {})
-    target_u = utilisation if utilisation is not None else getattr(board, "utilisation_target", 1.0)
-    budget = {}
-    for res, cap in device.items():
-        u = target_u.get(res, 1.0) if isinstance(target_u, dict) else target_u
-        budget[res] = int(cap*u)
-    budget.update(dict(getattr(board, "fixed_limits", {}) or {}))
+    """What a design can use of the board (capacity_of), then the overrides. `utilisation` replaces the usable part of every
+    resource of the device if given."""
+    budget = {r: int(n) for r, n in capacity_of(board, utilisation).items()}
     for res, v in (overrides or {}).items():
         budget[res] = v
     return budget
@@ -180,21 +190,23 @@ def point_key(target, p : dict) -> str:
 
 
 # ------------------------------------------------------------------ the objective
-def capacity_of(board) -> dict:
-    """{resource: how much the board has}: the device's, and the ones it has a fixed number of (memory channels)."""
-    return {**(getattr(board, "device", None) or {}), **(getattr(board, "fixed_limits", None) or {})}
+def capacity_of(board, part : float = None) -> dict:
+    """{resource: how much of it a design can use}: the usable part of the device's (`part` of each if given), and the ones the
+    board has a fixed number of (memory channels)."""
+    usable = getattr(board, "usable", None) or {}
+    return {**{r: round(n * (usable.get(r, 1) if part is None else part), 6) for r, n in (getattr(board, "device", None) or {}).items()},
+            **(getattr(board, "fixed_limits", None) or {})}
 
 
 def shares_of(need : dict, board) -> dict:
-    """{resource: (need - shell) / capacity} over the board's share_resources (every resource of the board the design
+    """{resource: need / capacity}, the shell included, over the board's share_resources (every resource of the board the design
     reports if it names none). Works on numbers and on arrays."""
     device = capacity_of(board)
-    shell = dict(getattr(board, "shell", {}) or {})
     names = [r for r in getattr(board, "share_resources", None) or device if r in need]
     missing = [r for r in names if not device.get(r)]
     if missing or not names:
         raise TargetError(f"the objective needs the board's capacity of {missing or 'at least one resource'}")
-    return {r: (need[r] - shell.get(r, 0)) / device[r] for r in names}
+    return {r: need[r] / device[r] for r in names}
 
 
 def objective_of(need : dict, time_ms : float, board, objective : str = OBJECTIVE, wires : dict = None) -> dict:
@@ -204,30 +216,16 @@ def objective_of(need : dict, time_ms : float, board, objective : str = OBJECTIV
     binding = max(shares, key=lambda r: (shares[r], r))
     if shares[binding] <= 0 or time_ms <= 0:
         raise TargetError(f"the objective is undefined: share {shares[binding]}, time {time_ms} ms")
-    return {"score": OBJECTIVES[objective][0](time_ms, shares[binding]), "share": shares[binding],
+    return {"score": OBJECTIVES[objective](time_ms, shares[binding]), "share": shares[binding],
             "binding_resource": binding, "shares": shares}
 
 
-def imbalance(entry : dict, time_ms : float, share : float) -> float:
-    """What a design gives up at most: its time over the time `time_ms` of the fastest design it is compared with, or its
-    share of the board over the share of the smallest, whichever is larger (1 = nothing)."""
-    return max(entry["time_ms"] / time_ms, entry["share"] / share)
-
-
-def rank(entries : list, objective : str = OBJECTIVE) -> list:
-    """The entries, best first, each given its "rank" (1 = chosen) and "equal" (its score is within the objective's
-    tie of the best): the equal ones by imbalance(), the balanced one first, then the others by score. Equal values are
-    split by score, then by what they use of all the resources together, then by key (rounded, so float noise cannot
-    split a tie)."""
-    if not entries:
-        return []
-    limit = min(e["score"] for e in entries) * (1 + OBJECTIVES[objective][1])
-    equal = [e for e in entries if e["score"] <= limit]
-    fastest, smallest = min(e["time_ms"] for e in equal), min(e["share"] for e in equal)
-    out = sorted(entries, key=lambda e: (*((0, round(imbalance(e, fastest, smallest), 9)) if e["score"] <= limit else (1, 0)),
-                                         round(e["score"], 9), round(sum(e["shares"].values()), 9), e["key"]))
+def rank(entries : list) -> list:
+    """The entries, best first, each given its "rank" (1 = chosen): by score, then by what they use of all the resources
+    together, then by key (rounded, so float noise cannot split a tie)."""
+    out = sorted(entries, key=lambda e: (round(e["score"], 9), round(sum(e["shares"].values()), 9), e["key"]))
     for i, entry in enumerate(out):
-        entry["rank"], entry["equal"] = i + 1, entry["score"] <= limit
+        entry["rank"] = i + 1
     return out
 
 
@@ -349,4 +347,4 @@ def explore(target, workload : dict, board, budget : dict, space : dict = None, 
             counts["mapped"] += 1
             counts["architectures mapped"] += not entry.pop("reused")
             ranking.append(entry)
-    return {"ranking": rank(ranking, objective), "counts": counts, "excluded": excluded}
+    return {"ranking": rank(ranking), "counts": counts, "excluded": excluded}

@@ -3,12 +3,18 @@ from __future__ import annotations
 
 from boards.board import Board
 
+# The part of each resource a design can use without risking its clock: AMD's guidelines, for the chip and for each of its regions
+# (the defaults of Vivado's report_failfast; the guide of Vitis, UG1393, "Timing Closure Considerations"). They are not hard limits:
+# above them "performance can be lower than initially estimated". By how much isn't known, so FactorFlow stays below them
+USABLE = {"lut": 0.70, "ff": 0.50, "dsp": 0.80, "bram": 0.80, "uram": 0.80}
+
 ALVEO_U55C = Board(
     name="alveo-u55c",
     part="xcu55c-fsvh2892-2L-e",
     device={"lut": 1_303_680, "ff": 2_607_360, "dsp": 9_024, "bram": 2_016, "uram": 960},
     shell={"lut": 107_889, "ff": 136_116, "dsp": 4, "bram": 198},
     hbm_banks=8,
+    usable=USABLE,
     fixed_limits={"bundles": 32},       # the HBM's 32 pseudo-channels, one for each AXI bundle
 )
 

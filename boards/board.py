@@ -1,8 +1,8 @@
 """What FactorFlow knows about a board: its physical description. Each board's file fills in these fields.
 
-The resource budget is the whole device times ``utilisation_target``, plus the fixed limits. The objective
-(design_space.py) is the execution time times the largest share, over ``share_resources``, of (design - ``shell``) /
-``device``: every design pays for the shell, so it is not charged to the accelerator.
+A chip is full before its last LUT is taken: above a part of each resource, ``usable``, a design risks to miss its clock or not
+to route. The budget and the objective (design_space.py) both count against that part. The design is everything on the chip, the
+vendor's ``shell`` included.
 """
 from __future__ import annotations
 
@@ -16,9 +16,6 @@ class Board:
     device: dict                    # what the chip has
     shell: dict                     # what the vendor's shell takes of it, before the accelerator gets anything
     hbm_banks: int                  # memory banks a kernel with 32-bit addresses can reach
-    utilisation_target: float = 0.95                    # the part of the device a design may use
+    usable: dict = field(default_factory=dict)          # {resource: the part of the device's a design can use}, all of it if not named
     fixed_limits: dict = field(default_factory=dict)    # what is not a part of the device: memory channels
     share_resources: tuple = ("lut", "ff", "dsp", "bram", "bundles")
-
-    def budget(self) -> dict:
-        return {**{k: int(v * self.utilisation_target) for k, v in self.device.items()}, **self.fixed_limits}

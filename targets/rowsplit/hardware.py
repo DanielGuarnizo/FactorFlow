@@ -16,12 +16,15 @@ AFEED_MAX_K = 14               # positions of one iteration of the activation fe
 ADDS_PER_COL, MULS_PER_COL = 15, 16             # one column of a group: 16 products and their adder tree
 CHAIN_ADDERS_PER_COL = 17      # the adders Bambu is allowed for a column that also adds the group before it
 FIFO_DEPTH = 32                # beats of every FIFO
+CONTROL_REGISTERS = 3          # on the way of the start and of the reset to each module, where the links have registers
 DRAIN_MIN_ADDERS = 8
 
 # The parameters a point may leave out, and what it means then. The key and the specification leave them out too.
 KNOB_DEFAULTS = {"link_bits": 0, "grp_ctrl": "nested", "linear": False, "wline_count": 4, "reduce": "drain",
                  "drain_body": "shipped", "grp_coalesce": False, "grp_fuse_write": False, "grp_zero_reset": False,
-                 "grp_lut_adders": 0, "p_out": 1}
+                 "grp_lut_adders": 0, "p_out": 1, "write_outstanding": 16, "afeed_memory": "unaligned", "unit_cycles": 1,
+                 "port_loaders": False, "m_groups": 1, "split": "", "col_positions": 1,
+                 "link_registers": False, "drains_per_word": 1}
 
 
 def knob(p: dict, k: str):
@@ -40,13 +43,46 @@ def layer_dims(wl: dict) -> tuple:
     return tuple(wl[k] for k in ("M", "C", "P", "Q", "R", "S"))
 
 
+def group_modules(p: dict) -> int:
+    """The compute groups of the array: `groups` that share the reduction, for each of its m_groups sets of output channels."""
+    return p["groups"] * knob(p, "m_groups")
+
+
+def out_cols(p: dict) -> int:
+    """The output channels computed at once."""
+    return p["cols"] * knob(p, "m_groups")
+
+
 def bundles_of(p: dict) -> int:
     """Memory ports: the activation feeders', one for each weight feeder and one for each writer."""
     return p["groups"] * p["masters_per_afeed"] + p["p_w"] + knob(p, "p_out")
 
 
+def output_words(p: dict, n_pos: int) -> tuple:
+    """(bits, a drain's words for a group of output channels, the memory words one of them of every drain of a writer
+    makes). drains_per_word drains give a part each of a memory word; where the last word has fewer, zeros fill it."""
+    share = knob(p, "drains_per_word")
+    joined = drains_of(p) // knob(p, "p_out")
+    return 32 * LANES // share, -(-n_pos * share // OUTPUT_BEAT_POSITIONS), -(-joined // share)
+
+
+def writer_step(beats: int) -> int:
+    """The beats of one iteration of a writer that stores `beats` of them."""
+    return next(u for u in (8, 4, 2, 1) if beats % u == 0)
+
+
+def columns(p: dict) -> int:
+    """The columns of a set of groups: `cols` output channels, each on as many columns as it has position pairs at a time."""
+    return p["cols"] * knob(p, "col_positions")
+
+
+def drains_of(p: dict) -> int:
+    """The drains: one for every column of every set."""
+    return columns(p) * knob(p, "m_groups")
+
+
 def hw_channels(M: int, cols: int) -> int:
-    """The output channels computed: M in whole groups of cols. The added ones have zero weights and are dropped."""
+    """The output channels computed: M in whole groups of cols (out_cols()). The added ones have zero weights and are dropped."""
     return -(-M // cols) * cols
 
 
@@ -69,8 +105,13 @@ def lin_npos(P: int, Q: int, W: int) -> int:
 
 def positions(p: dict, wl: dict) -> int:
     if knob(p, "linear"):
-        return lin_npos(wl["P"], wl["Q"], p["block_W"])
+        return lin_npos(wl["P"], wl["Q"], p["block_W"] * knob(p, "col_positions"))
     return math.prod(hw_layer(wl["P"], wl["Q"]))
+
+
+def column_positions(p: dict, wl: dict) -> int:
+    """The positions a column computes in a pass."""
+    return positions(p, wl) // knob(p, "col_positions")
 
 
 def afeed_k(p: dict, wl: dict):
@@ -84,10 +125,43 @@ def afeed_k(p: dict, wl: dict):
     return max(k for k in range(2, AFEED_MAX_K + 1, 2) if q % k == 0)
 
 
+def row_padding(p: dict, wl: dict) -> int:
+    """Pixels added to a row of the input in an activation feeder. Memories by the address modulo n, the positions of a word,
+    give a word at once if its pixels are in different ones. Across the end of a row they are if a row is as long as the
+    positions of one, or longer by a multiple of n; and no word crosses it if n divides the positions."""
+    n = AFEED_PACK * knob(p, "col_positions")
+    if n == AFEED_PACK or knob(p, "afeed_memory") != "parity" or wl["Q"] % n == 0:
+        return 0
+    return (1 - wl["S"]) % n
+
+
+def row_gap(p: dict, wl: dict) -> int:
+    """Places left empty after a row in the memories of such a feeder, when n divides the positions of a row. If a row takes a
+    multiple of n places, every word of a pass starts in the same memory, one of the first S, and its pixels are turned to
+    their places by 0 to S - 1 of them instead of by any number. Only where that saves a level of multiplexers, and if every
+    row begins at the first memory port."""
+    n, S = AFEED_PACK * knob(p, "col_positions"), wl["S"]
+    if n == AFEED_PACK or knob(p, "afeed_memory") != "parity" or wl["Q"] % n or (wl["Q"] + S - 1) % p["masters_per_afeed"]:
+        return 0
+    return (1 - S) % n if (S - 1).bit_length() < n.bit_length() - 1 else 0
+
+
+def turns(p: dict, wl: dict) -> int:
+    """How many different turns the pixels of a word need in a feeder of memories by the address modulo n: row_gap()."""
+    n, S = AFEED_PACK * knob(p, "col_positions"), wl["S"]
+    return min(S, n) if wl["Q"] % n == 0 and (S - 1 + row_gap(p, wl)) % n == 0 else n
+
+
+def stored_pixels(p: dict, wl: dict) -> int:
+    """Places one chunk takes in an activation feeder's memories: its pixels and the gaps between its rows."""
+    pixels, gap = input_pixels(p, wl), row_gap(p, wl)
+    return pixels + gap * (pixels // (wl["Q"] + wl["S"] - 1)) if gap else pixels
+
+
 def input_pixels(p: dict, wl: dict) -> int:
     """Pixels of one chunk an activation feeder loads: the window of the positions it streams."""
     if knob(p, "linear"):
-        return (-(-positions(p, wl) // wl["Q"]) + wl["R"] - 1) * (wl["Q"] + wl["S"] - 1)
+        return (-(-positions(p, wl) // wl["Q"]) + wl["R"] - 1) * (wl["Q"] + wl["S"] - 1 + row_padding(p, wl))
     Ph, Qh = hw_layer(wl["P"], wl["Q"])
     return (Ph + wl["R"] - 1) * (Qh + wl["S"] - 1)
 
@@ -130,10 +204,13 @@ def lean_drain(p: dict) -> dict:
 
 
 # ---------------------------------------------------------------- the (chunk, tap) pairs: the mapping on the rows
-def rows_split(layer: tuple, G: int) -> tuple:
-    """(cg, rg, sg): how the G row groups split the reduction: chunks of 16 channels first, then R, then S. As many
-    chunks as possible, so that each group buffers the fewest."""
+def rows_split(layer: tuple, G: int, split: str = "") -> tuple:
+    """(cg, rg, sg): how the G row groups split the reduction: as `split` says ("2x3x1": 2 chunks, 3 rows of the filter, 1 of
+    its columns), or chunks of 16 channels first, then R, then S: as many chunks as possible, so that each group buffers the
+    fewest."""
     M, C, P, Q, R, S = layer
+    if split:
+        return tuple(map(int, split.split("x")))
     cg = math.gcd(G, C // LANES)
     rg = math.gcd(G // cg, R)
     sg = math.gcd(G // cg // rg, S)
@@ -142,23 +219,23 @@ def rows_split(layer: tuple, G: int) -> tuple:
 
 
 @functools.lru_cache(maxsize=None)
-def groups_of(layer: tuple, G: int) -> tuple:
+def groups_of(layer: tuple, G: int, split: str = "") -> tuple:
     """(every group's pairs in pass order, pairs a group, chunks a group, (cg, rg, sg)), as the mapping says it: the
     index on the rows (SARows) is the inner digit of each reduction dimension and the index in time (ABuf) the outer
     one. Group (c_g*rg + r_g)*sg + s_g runs in pass (ct, rt, st)
         chunk = ct*cg + c_g,  r = rt*rg + r_g,  s = st*sg + s_g."""
     M, C, P, Q, R, S = layer
     nchunk = C // LANES
-    cg, rg, sg = rows_split(layer, G)
+    cg, rg, sg = rows_split(layer, G, split)
     pairs = tuple(tuple((ct * cg + ci, rt * rg + ri, st * sg + si)
                         for ct in range(nchunk // cg) for rt in range(R // rg) for st in range(S // sg))
                   for ci in range(cg) for ri in range(rg) for si in range(sg))
     return pairs, nchunk * R * S // G, nchunk // cg, (cg, rg, sg)
 
 
-def group_pairs(wl: dict, G: int) -> list:
+def group_pairs(wl: dict, G: int, split: str = "") -> list:
     """[[[chunk, r, s], ...] for each group], each group's pairs in pass order."""
-    return [[list(t) for t in pairs] for pairs in groups_of(layer_dims(wl), G)[0]]
+    return [[list(t) for t in pairs] for pairs in groups_of(layer_dims(wl), G, split)[0]]
 
 
 def slots(pairs) -> list:

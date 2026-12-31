@@ -202,7 +202,7 @@ the repository around it.
 | `ff_arch.json` | the full specification of the accelerator (`targets/rowsplit/README.md` documents every field): all the next step reads |
 | `check/ff_arch.json` | the same accelerator on a small layer, for the simulation that checks the generated hardware |
 | `SUMMARY.txt` | the choice in words: architecture, time, resources, the runner-ups, why it won |
-| `search.json` | the search: the space, how many points were excluded and why, the designs that count as equal, the best of each array size |
+| `search.json` | the search: the space, how many points were excluded and why, the chosen design, the best of each array size |
 
 `provenance` in both `ff_arch.json` says who made it: `kind` is `choice` for this command.
 
@@ -213,16 +213,17 @@ doesn't know which designs were built or run, and never prefers or forbids one b
 
 ### The objective
 
-FactorFlow minimises **execution time x share of the board**. The share is the largest, over LUT, registers, DSP, BRAM and
-memory channels, of `(design - shell) / board`: the vendor's shell is there whatever is built. Designs whose products differ by
-less than 5 %, the error of the models, count as equal; the balanced one is chosen, which gives up the same proportion of time
-and of the board. The objective is part of FactorFlow, not an option. `design_space.py` gives the reasons.
+FactorFlow minimises **execution time / free part of the board**: it looks for the largest speed x free board. The time is all
+the user waits, the host's start included. The free part is 1 - the design's share, which is the largest, over LUT, registers, DSP,
+BRAM, memory channels and wires, of what the design takes of the board, the vendor's shell included. A small array is slow and a
+large one leaves no board, so every layer has one best size. The objective is part of FactorFlow, not an option.
+`design_space.py` gives the reasons.
 
 ### The search
 
 It is exact: every legal point's objective is computed. The target gives the resources of all the points of a structure at once,
 and the time each takes at best. The floorplan, the clock that follows from it and FactorFlow's mapping run are done for the
-points in order of their objective, up to the first one beyond the tie window of the best design built. `search.py` states the
+points in order of their objective, up to the first one that is worse than the best design built. `search.py` states the
 argument, and `tests/factorflow/test_search.py` compares it with the search that visits every point. The number of processes (at
 most 32, niced) never changes the result.
 

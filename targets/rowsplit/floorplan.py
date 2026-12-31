@@ -2,31 +2,43 @@
 
 A region holds the modules put in it, the FIFOs they read and the platform's own logic. A boundary between two regions
 is crossed by every link and every memory port that connects the two sides: a memory port reaches down to the HBM, below
-the first region. place() finds the floorplan that spreads the design best: the smallest largest share of routing_of().
+the first region. place() finds the floorplan that spreads the design best: of those that fit in every region, the one that
+takes the smallest share of the wires, which is what the objective charges for.
 
 The groups of a kernel are all alike, and so are its drains and its feeders, so a floorplan is counted, not listed: a
 STATE is (A, y, F, m, w, d) with A[a][r] the groups whose activation feeder sits in region a and whose compute group in
 region r, y[s] the drains of region s, F[k] the region of weight feeder k (which feeds groups k*gf ..., the groups being
 numbered by region), m[k] and w[k] the regions of merge k and its writer (for the drains k*dm ..., numbered by region too),
-d = 1 if a chain of groups runs downwards.
+d = 1 if a chain of groups runs downwards. With several sets of groups a state names every group: floorplan_sets.py.
 """
 from __future__ import annotations
 
 import functools
 
-from boards.alveo_u55c import (HBM_SLR, N_SLR, PLATFORM_SLL, PLATFORM_WIRE, PLATFORM_WIRE_PER_BUNDLE, REGION_ROWS, REGION_WIRE,
+from boards.alveo_u55c import (HBM_SLR, N_SLR, PLATFORM_SLL, PLATFORM_WIRE, PLATFORM_WIRE_PER_BUNDLE, REGION_ROWS, REGION_WIRE, USABLE,
                                SITES, SLL_PER_BOUNDARY, platform)
 from targets.rowsplit import cost
-from targets.rowsplit.hardware import AFEED_PACK, LANES, is_chain, knob, link_words
+from targets.rowsplit.hardware import AFEED_PACK, LANES, columns, is_chain, knob, link_words
 
 BEAT_BITS = 32 * LANES
 HANDSHAKE = 2                  # a FIFO's control wires
 AXI_WIRES = {"read": BEAT_BITS + 70, "write": BEAT_BITS + 136}       # a memory port: its data, address and control
-# The vertical wiring a kernel needs in a region, in tiles: the nets inside a module, for each of its LUTs, and the rows a link
-# runs in the region of each of its ends, for each bit of both together. A link that passes through a region takes all its rows
-WIRE_PER_LUT, WIRE_PER_LINK_BIT = 11.2, 69
+# The vertical wiring a kernel needs in a region, in tiles. The nets inside a module of N registers and LUTs: so much for each when
+# they are local; in a large module the nets that cross it are longer than that, and they grow with its side, as the root of N. And
+# the rows a link runs in the region of each of its ends, for each bit of both together. A link that passes through a region takes
+# all its rows
+WIRE_PER_CELL, WIRE_ACROSS, WIRE_PER_LINK_BIT = 7.75, 0.023, 69
+# The wiring is not spread evenly: the densest 64 x 64 tiles of a region need so many times its average, and are full first
+WIRE_PEAK = 1.88
+ROUNDING = 1e-3                # place() rounds the modules' sizes: its wiring can be so much below least_wires()'s
 RESOURCES = ("lut", "dsp", "bram", "wiring")
 REGIONS = range(N_SLR)
+
+
+def module_wire(lut: float, ff: float) -> float:
+    """The vertical wiring of the nets inside a module."""
+    n = lut + ff
+    return n * max(WIRE_PER_CELL, WIRE_ACROSS * n ** 0.5)
 
 
 def compositions(n: int, k: int = N_SLR) -> list:
@@ -37,26 +49,36 @@ def compositions(n: int, k: int = N_SLR) -> list:
 class Shape:
     """All a floorplan depends on: how many modules of each kind, their sizes, the width of their links."""
 
-    def __init__(self, G, cols, p_w, masters, link, sizes, chain=False, p_out=1):
-        self.G, self.cols, self.p_w, self.masters, self.link, self.chain = G, cols, p_w, masters, link, chain
-        self.p_out, self.dm, self.gf, self.bundles = p_out, cols // p_out, G // p_w, G * masters + p_w + p_out
+    def __init__(self, G, cols, p_w, masters, link, sizes, chain=False, p_out=1, K=1, loaders=False, pairs=1, share=1):
+        # with loaders every memory port stays in the region of the HBM, and a FIFO leads from there to an activation feeder
+        self.loaders, self.input_wires = loaders, BEAT_BITS + HANDSHAKE if loaders else AXI_WIRES["read"]
+        self.G, self.cols, self.p_w, self.masters, self.link, self.chain, self.K = G, cols, p_w, masters, link, chain, K
+        self.p_out, self.dm, self.gf, self.bundles = p_out, cols * K // p_out, G * K // p_w, G * masters + p_w + p_out
+        self.word = AFEED_PACK * pairs * BEAT_BITS      # an activation feeder's: `pairs` pairs of positions
+        self.part = BEAT_BITS // share                  # a drain's: of a memory word that `share` drains fill
 
         def use(kind, reads=(), writes=()):     # a module and the FIFOs it reads: (LUT, DSP, block RAM, wiring)
-            lut, dsp, bram = sizes[kind][:3]
+            lut, dsp, bram, ff = sizes[kind]
+            inside = module_wire(lut, ff)
             lut += sum(n * cost.fifo_lut(bits) for n, bits in reads)
             ends = sum(n * (bits + HANDSHAKE) for n, bits in (*reads, *writes))
-            return lut, dsp, bram, WIRE_PER_LUT * lut + WIRE_PER_LINK_BIT / 2 * ends
-        words, beat, out = (1, AFEED_PACK * BEAT_BITS), (1, BEAT_BITS), (cols, link)
+            return lut, dsp, bram, inside + WIRE_PER_LINK_BIT / 2 * ends
+        words, beat, out = (1, self.word), (1, BEAT_BITS), (cols, link)
         port = {k: (1, bits - HANDSHAKE) for k, bits in AXI_WIRES.items()}      # its end at the HBM is the platform's
         self.grp = use("grp", (words, beat), (out,))
         self.grpc = use("grpc", (words, beat, out), (out,)) if chain else self.grp      # a group chained to the one before it
-        self.drain = use("drain", ((1 if chain else G, link),), (beat,))
-        self.afeed = use("afeed", (), (words, *[port["read"]] * masters))
+        self.drain = use("drain", ((1 if chain else G, link),), ((1, self.part),))
+        # one net to all the groups of the feeder, with the control wires of each one's FIFO
+        self.afeed = use("afeed", ((masters, BEAT_BITS),) if loaders else (),
+                         (words, (K - 1, 0), *([] if loaders else [port["read"]] * masters)))
         self.wfeed = use("wfeed", (), ((self.gf, BEAT_BITS), port["read"]))
-        self.merge, self.writer = use("merge", ((self.dm, BEAT_BITS),), (beat,)), use("writer", (beat,), (port["write"],))
-        self.capacity = [s + (REGION_WIRE,) for s in SITES]
+        self.merge, self.writer = use("merge", ((self.dm, self.part),), (beat,)), use("writer", (beat,), (port["write"],))
+        self.capacity = [tuple(n * USABLE[r] for n, r in zip(s, RESOURCES)) + (REGION_WIRE / WIRE_PEAK,) for s in SITES]
         self.platform = [p + (PLATFORM_WIRE[s] + PLATFORM_WIRE_PER_BUNDLE * self.bundles * (s == HBM_SLR),)
                          for s, p in enumerate(platform(self.bundles))]
+        if loaders:
+            load = use("aload", (), (beat, port["read"]))
+            self.platform[HBM_SLR] = tuple(x + G * masters * y for x, y in zip(self.platform[HBM_SLR], load))
 
     # ---- the cost of a state
     def feeds(self, x, d) -> list:
@@ -85,37 +107,39 @@ class Shape:
             n = ((x[s] - (s == head), self.grpc), (s == head, self.grp), (na[s], self.afeed), (y[s], self.drain),
                  (F.count(s), self.wfeed), (m.count(s), self.merge), (w.count(s), self.writer), (1, self.platform[s]))
             fill.append([sum(k * u[r] for k, u in n) / self.capacity[s][r] for r in range(len(RESOURCES))])
-        link, beat, cross, feeds = self.link + HANDSHAKE, BEAT_BITS + HANDSHAKE, [], self.feeds(x, d)
-        joins = self.joins(y)
+        link, beat, part = self.link + HANDSHAKE, BEAT_BITS + HANDSHAKE, self.part + HANDSHAKE
+        cross, feeds, joins = [], self.feeds(x, d), self.joins(y)
         for b in range(N_SLR - 1):                           # the boundary between regions b and b + 1
             below, drains = sum(x[:b + 1]), sum(y[:b + 1])
             if self.chain:         # one hop of the chain, and the last group's links to the drains
                 v = link * (self.cols * (0 < below < self.G) + (self.cols - drains if last <= b else drains))
             else:
                 v = link * (below * (self.cols - drains) + (self.G - below) * drains)
-            v += (AFEED_PACK * BEAT_BITS + HANDSHAKE) * sum(A[a][r] for a in REGIONS for r in REGIONS if (a <= b) != (r <= b))
+            v += (self.word + HANDSHAKE) * sum(A[a][r] for a in REGIONS for r in REGIONS if (a <= b) != (r <= b))
             v += beat * sum(sum(n[b + 1:]) if f <= b else sum(n[:b + 1]) for n, f in zip(feeds, F))
-            v += beat * sum((sum(n[b + 1:]) if i <= b else sum(n[:b + 1])) + ((i <= b) != (o <= b)) for n, i, o in zip(joins, m, w))
-            v += AXI_WIRES["read"] * (self.masters * sum(na[b + 1:]) + sum(f > b for f in F)) + AXI_WIRES["write"] * sum(o > b for o in w)
+            v += sum(part * (sum(n[b + 1:]) if i <= b else sum(n[:b + 1])) + beat * ((i <= b) != (o <= b)) for n, i, o in zip(joins, m, w))
+            v += self.input_wires * self.masters * sum(na[b + 1:]) + AXI_WIRES["read"] * sum(f > b for f in F) \
+                + AXI_WIRES["write"] * sum(o > b for o in w)
             cross.append((v + PLATFORM_SLL[b]) / SLL_PER_BOUNDARY)
         for s in range(1, N_SLR - 1):                        # the bits that pass through region s, from below it to above it
             def pairs(n, k):       # of n[r] things of each region r and k[r] of others, the pairs on opposite sides of s
                 return sum(n[:s]) * sum(k[s + 1:]) + sum(n[s + 1:]) * sum(k[:s])
             at = [[r == t for r in REGIONS] for t in REGIONS]
             v = link * (self.cols * (not x[s] and pairs(x, x) > 0) + pairs(at[last], y) if self.chain else pairs(x, y))
-            v += (AFEED_PACK * BEAT_BITS + HANDSHAKE) * sum(pairs(at[a], A[a]) for a in REGIONS)
-            v += beat * (sum(pairs(at[f], n) for n, f in zip(feeds, F))
-                         + sum(pairs(at[i], n) + pairs(at[i], at[o]) for n, i, o in zip(joins, m, w)))
-            v += AXI_WIRES["read"] * (self.masters * pairs(at[HBM_SLR], na) + sum(pairs(at[HBM_SLR], at[f]) for f in F))
+            v += (self.word + HANDSHAKE) * sum(pairs(at[a], A[a]) for a in REGIONS)
+            v += beat * sum(pairs(at[f], n) for n, f in zip(feeds, F))
+            v += sum(part * pairs(at[i], n) + beat * pairs(at[i], at[o]) for n, i, o in zip(joins, m, w))
+            v += self.input_wires * self.masters * pairs(at[HBM_SLR], na) + AXI_WIRES["read"] * sum(pairs(at[HBM_SLR], at[f]) for f in F)
             v += AXI_WIRES["write"] * sum(pairs(at[HBM_SLR], at[o]) for o in w)
             fill[s][-1] += REGION_ROWS * v / self.capacity[s][-1]
         return fill, cross
 
     def score(self, state) -> tuple:
-        """(the largest share, the sum of the regions' and the boundaries'): the smaller, the better spread."""
+        """What the objective charges for a floorplan first: (how far it is over what a region has, the largest share of the
+        wires, the sum of the regions' and the boundaries')."""
         fill, cross = self.shares(state)
         every = [max(f) for f in fill] + cross
-        return round(max(every), 4), round(sum(every), 4)
+        return max(round(max(every), 4), 1), round(max([f[-1] for f in fill] + cross), 4), round(sum(every), 4)
 
     # ---- the search
     def near_feeders(self, x, d) -> list:
@@ -135,13 +159,13 @@ class Shape:
         cap = np.array(self.capacity, float)
         grp, grpc, drain, afeed, wfeed, merge, writer = (np.array(u, float) for u in (
             self.grp, self.grpc, self.drain, self.afeed, self.wfeed, self.merge, self.writer))
-        link, beat, wide = self.link + HANDSHAKE, BEAT_BITS + HANDSHAKE, AFEED_PACK * BEAT_BITS + HANDSHAKE
+        link, beat, wide, part = (x + HANDSHAKE for x in (self.link, BEAT_BITS, self.word, self.part))
         one = np.eye(N_SLR)
         xl, yl = ([Z[:, :b + 1].sum(1) for b in range(N_SLR - 1)] for Z in (X, Y))
         # the parts of a region's fill and of a boundary's wires that depend on the merge (last axis: the resources)
         fixed = self.p_out * (one[:, :, None] * merge + one[0][None, :, None] * writer) + np.array(self.platform, float)[None]
-        to_merge = [beat * (np.where(np.arange(N_SLR) <= b, (self.cols - yl[b])[:, None], yl[b][:, None])
-                            + self.p_out * (np.arange(N_SLR) > b)) for b in range(N_SLR - 1)]
+        to_merge = [part * np.where(np.arange(N_SLR) <= b, (self.cols - yl[b])[:, None], yl[b][:, None])
+                    + beat * self.p_out * (np.arange(N_SLR) > b) for b in range(N_SLR - 1)]
         best = {}
         for d in ((0, 1) if self.chain else (0,)):
             if self.chain:
@@ -153,7 +177,7 @@ class Shape:
                 groups = X[:, :, None] * grp
                 between = [link * (xl[b][:, None] * (self.cols - yl[b]) + (self.G - xl[b])[:, None] * yl[b])
                            for b in range(N_SLR - 1)]
-            places = [[(f,)] * len(X) for f in REGIONS] if self.p_w == 1 else [[tuple(self.near_feeders(x, d)) for x in X]]
+            places = [[(HBM_SLR,) * self.p_w] * len(X)] if self.loaders else [[(f,)] * len(X) for f in REGIONS] if self.p_w == 1 else [[tuple(self.near_feeders(x, d)) for x in X]]
             feeders = []
             for F in places:       # (the regions, the feeders in each region, their wires over each boundary)
                 n, f = np.array([self.feeds(x, d) for x in X]), np.array(F)
@@ -165,17 +189,20 @@ class Shape:
                 for F, n_wfeed, w_wires in feeders:
                     fill = ((groups + at[:, :, None] * afeed + n_wfeed[:, :, None] * wfeed) / cap)[:, None, None] \
                         + (Y[:, :, None] * drain / cap)[None, :, None] + (fixed / cap)[None, None]
-                    every = [fill.max(-1)]
+                    every, wires = [fill.max(-1)], [fill[..., -1]]
                     for b in range(N_SLR - 1):
-                        v = between[b] + (wide * split[b] + w_wires[b] + AXI_WIRES["read"] * self.masters * at[:, b + 1:].sum(1))[:, None]
+                        v = between[b] + (wide * split[b] + w_wires[b] + self.input_wires * self.masters * at[:, b + 1:].sum(1))[:, None]
                         every.append(((v[:, :, None] + to_merge[b] + PLATFORM_SLL[b]) / SLL_PER_BOUNDARY)[..., None])
+                    wires = np.concatenate(wires + every[1:], -1)
                     every = np.concatenate(every, -1)
                     top, total = np.round(every.max(-1), 4).ravel(), np.round(every.sum(-1), 4).ravel()
-                    i = int(np.argmin(top * 1e6 + total))
-                    if down not in best or (top[i], total[i]) < best[down][0]:
+                    key = np.maximum(top, 1), np.round(wires.max(-1), 4).ravel(), total
+                    i = int(np.lexsort(key[::-1])[0])
+                    key = tuple(float(k[i]) for k in key)
+                    if down not in best or key < best[down][0]:
                         xi, yi, m = np.unravel_index(i, every.shape[:3])
                         A = [[int(X[xi][r]) * (down[r] == a) for r in REGIONS] for a in REGIONS]
-                        best[down] = (top[i], total[i]), (A, [int(v) for v in Y[yi]], list(F[xi]), [int(m)] * self.p_out, [0] * self.p_out, d)
+                        best[down] = key, (A, [int(v) for v in Y[yi]], list(F[xi]), [int(m)] * self.p_out, [0] * self.p_out, d)
         return [state for _, state in best.values()]
 
     def moves(self, state):
@@ -198,12 +225,12 @@ class Shape:
                     yield A, z, F, m, w, d
         for t in REGIONS:
             for k in range(len(F)):
-                if F[k] != t:
+                if F[k] != t and not self.loaders:
                     yield A, y, F[:k] + [t] + F[k + 1:], m, w, d
             for k in range(self.p_out):
                 if m[k] != t:
                     yield A, y, F, m[:k] + [t] + m[k + 1:], w, d
-                if w[k] != t:
+                if w[k] != t and not self.loaders:
                     yield A, y, F, m, w[:k] + [t] + w[k + 1:], d
 
     def best(self) -> tuple:
@@ -234,16 +261,23 @@ class Shape:
         A, y, F, m, w, d = state
         groups = sorted((r, a) for a in REGIONS for r in REGIONS for _ in range(A[a][r]))[::-1 if d else 1]
         at = {name: s for g, (r, a) in enumerate(groups) for name, s in ((f"afeed{g}", a), (f"grp{g}", r), (f"wpace{g}", r))}
+        at.update((f"aload{g}_{i}", HBM_SLR) for g in range(self.G * self.loaders) for i in range(self.masters))
         at.update((f"drain{c}", s) for c, s in enumerate(s for s in REGIONS for _ in range(y[s])))
         at.update((f"wfeed{k}" if self.p_w > 1 else "wfeed", f) for k, f in enumerate(F))
         at.update((f"{n}{k}" if self.p_out > 1 else n, s) for n, places in (("merge", m), ("writer", w)) for k, s in enumerate(places))
         return at
 
 
+def shape_for(*shape, **options) -> Shape:
+    """The Shape of these modules; with several sets of groups, one whose states name every group."""
+    from targets.rowsplit.floorplan_sets import Sets
+    return (Sets if shape[-1] > 1 else Shape)(*shape, **options)
+
+
 @functools.lru_cache(maxsize=None)
 def _place(*shape) -> dict:
-    G, cols, p_w, masters, link, sizes, chain, p_out = shape
-    s = Shape(G, cols, p_w, masters, link, dict(sizes), chain, p_out)
+    *start, sizes, chain, p_out, K, loaders, pairs, share = shape
+    s = shape_for(*start, dict(sizes), chain, p_out, K, loaders=loaders, pairs=pairs, share=share)
     state = s.best()
     fill, cross = s.shares(state)
     return {"state": state, "cut_bits": s.cut_bits(state), "regions": s.regions(state),
@@ -253,26 +287,45 @@ def _place(*shape) -> dict:
 def place(p: dict, wl: dict) -> dict:
     """The best floorplan of a point: {"regions": {instance: region}, "fill": each region's share of every one of
     RESOURCES, "crossings": the share of each boundary's wires, "cut_bits": the link bits that enter one drain from other regions}."""
-    sizes = {k: tuple(round(x) for x in v[:3]) for k, v in cost.module_sizes(p, wl).items()}
-    return _place(p["groups"], p["cols"], p["p_w"], p["masters_per_afeed"], link_words(p)[0], tuple(sizes.items()), is_chain(p),
-                  knob(p, "p_out"))
+    sizes = {k: tuple(round(x) for x in v) for k, v in cost.module_sizes(p, wl).items()}
+    return _place(p["groups"], columns(p), p["p_w"], p["masters_per_afeed"], link_words(p)[0], tuple(sizes.items()), is_chain(p),
+                  knob(p, "p_out"), knob(p, "m_groups"), knob(p, "port_loaders"), knob(p, "col_positions"), knob(p, "drains_per_word"))
 
 
 # ---------------------------------------------------------------- what the routing asks of the chip
 def routing_of(fp: dict) -> dict:
-    """{resource: used / what the chip has}: of the fullest region, and "crossings" of the fullest boundary. Above 1 the
-    design cannot exist."""
+    """{resource: used / what a design can use of it}: of the fullest region, and "crossings" of the fullest boundary. Above 1 the
+    design cannot be built for its clock."""
     return {**{r: max(f[r] for f in fp["fill"]) for r in RESOURCES}, "crossings": max(fp["crossings"])}
 
 
 def wires_of(fp: dict) -> dict:
-    """The shares of the chip's wires that the kernel takes, the shell's apart: of the region that needs most of its own, and
+    """The shares of the chip's wires that are taken, the shell's included: of the region that needs most of its own, and
     of the boundary crossed most."""
-    return {"region wires": max(f["wiring"] - PLATFORM_WIRE[s] / REGION_WIRE for s, f in enumerate(fp["fill"])),
-            "boundary wires": max(c - PLATFORM_SLL[b] / SLL_PER_BOUNDARY for b, c in enumerate(fp["crossings"]))}
+    return {"region wires": max(f["wiring"] for f in fp["fill"]),
+            "boundary wires": max(fp["crossings"])}
+
+
+def wiring_of(p: dict, sizes: dict) -> list:
+    """[the vertical wiring of the kernel's own modules and links, what the platform takes in each region], wherever the
+    modules sit: links that pass through a region add to it. A sum of terms of the feeders and of the rest."""
+    s = shape_for(p["groups"], columns(p), p["p_w"], p["masters_per_afeed"], link_words(p)[0], sizes, is_chain(p), knob(p, "p_out"),
+                  knob(p, "m_groups"), loaders=knob(p, "port_loaders"), pairs=knob(p, "col_positions"), share=knob(p, "drains_per_word"))
+    count = ((1, s.grp), (s.G * s.K - 1, s.grpc), (s.G, s.afeed), (s.cols * s.K, s.drain), (s.p_w, s.wfeed), (s.p_out, s.merge),
+             (s.p_out, s.writer))
+    return [sum(n * u[-1] for n, u in count), *(p[-1] for p in s.platform)]
+
+
+def least_wires(own, *platform, larger=max):
+    """The share of wires_of() that no floorplan can go below, from wiring_of(): the wiring spread evenly over the regions, if the
+    platform leaves room for that, and the platform's own wires over the boundaries. Works on arrays."""
+    level = (own + sum(platform)) / N_SLR
+    for x in platform:
+        level = larger(level, x)
+    return larger(level * (1 - ROUNDING) / (REGION_WIRE / WIRE_PEAK), max(PLATFORM_SLL) / SLL_PER_BOUNDARY)
 
 
 def unroutable(fp: dict):
     """None, or what the design needs more of than the chip has."""
     over = {r: v for r, v in routing_of(fp).items() if v > 1}
-    return ("its best floorplan needs more than a region has: " + ", ".join(f"{r} {v:.0%}" for r, v in over.items())) if over else None
+    return ("its best floorplan needs more of a region than a design can use: " + ", ".join(f"{r} {v:.0%}" for r, v in over.items())) if over else None
