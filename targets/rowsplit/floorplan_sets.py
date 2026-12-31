@@ -8,7 +8,8 @@ writers. Weight feeder f feeds the groups f*gf ... in the order g*K + k, merge j
 k*cols + c, the drains of a set being numbered by region. costs() counts any number of rows at once.
 
 A feeder drives the same data into the FIFOs of all its groups: one net, which crosses a boundary once however many of them lie
-beyond it, and leaves the feeder once. The control wires of each FIFO are its own.
+beyond it, and leaves the feeder once. The control wires of each FIFO are its own. With registers at the boundaries that is so only where
+one end sends the words to all the groups (narrow_pixels), which then share the registers: other links have each its own.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import itertools
 import numpy as np
 
 from boards.alveo_u55c import HBM_SLR, N_SLR, PLATFORM_SLL, REGION_ROWS, SLL_PER_BOUNDARY
-from targets.rowsplit.floorplan import AXI_WIRES, BEAT_BITS, HANDSHAKE, REGIONS, Shape, compositions
+from targets.rowsplit.floorplan import AXI_WIRES, HANDSHAKE, REGIONS, Shape, compositions
 from targets.rowsplit.hardware import AFEED_PACK
 
 SPLITS = 24                    # the starts deal the groups over the regions in as many equal parts, or one by one if they are fewer
@@ -57,8 +58,10 @@ class Sets(Shape):
         def apart(x, n):            # the ends [row][i][...] on the other side of the module x[row][i] they are linked to
             return (below(x) * above(n).sum(2) + above(x) * below(n).sum(2)).sum(1)
         v = (self.link + HANDSHAKE) * (below(r).sum(1) * Y[:, :, hi:].sum(2) + above(r).sum(1) * Y[:, :, :lo].sum(2)).sum(1)
-        v = v + self.word * (below(a) & above(r).any(2) | above(a) & below(r).any(2)).sum(1) + HANDSHAKE * apart(a, r)
-        v = v + (BEAT_BITS + HANDSHAKE) * (apart(F, fed) + apart(m, w[:, :, None])) + (self.part + HANDSHAKE) * apart(m, joined)
+        v = v + (HANDSHAKE if self.one_way else self.word + HANDSHAKE) * apart(a, r)
+        if self.one_way:
+            v = v + self.word * (below(a) & above(r).any(2) | above(a) & below(r).any(2)).sum(1)
+        v = v + (self.beat + HANDSHAKE) * apart(F, fed) + (self.out + HANDSHAKE) * apart(m, w[:, :, None]) + (self.part + HANDSHAKE) * apart(m, joined)
         far = above if below(HBM_SLR) else below if above(HBM_SLR) else np.zeros_like
         return v + self.input_wires * self.masters * far(a).sum(1) + AXI_WIRES["read"] * far(F).sum(1) + AXI_WIRES["write"] * far(w).sum(1)
 
@@ -68,10 +71,12 @@ class Sets(Shape):
         def count(z): return np.stack([(z == s).reshape(len(V), -1).sum(1) for s in REGIONS], 1)
         used = sum(n[:, :, None] * u for n, u in zip((count(r), count(a), Y.sum(1), count(F), count(m), count(w)), self.units)) + self.fixed
         joined = self.drains(Y).reshape(len(V), self.p_out, self.dm)
-        for s in range(1, N_SLR - 1):                        # what passes through a region
-            used[:, s, -1] += REGION_ROWS * self.between(parts, joined, s, s + 1)
-        cross = [self.between(parts, joined, b + 1, b + 1) + PLATFORM_SLL[b] for b in range(N_SLR - 1)]
-        return used / self.sites, np.stack(cross, 1) / SLL_PER_BOUNDARY
+        over = [self.between(parts, joined, b + 1, b + 1) for b in range(N_SLR - 1)]
+        for s in REGIONS:                                    # the ends in region s whose other end is in another one
+            used[:, s, -1] += self.away * sum(over[max(s - 1, 0):s + 1])
+        for s in range(1, N_SLR - 1):                        # what passes through a region, counted as two ends above
+            used[:, s, -1] += (REGION_ROWS - 2 * self.away) * self.between(parts, joined, s, s + 1)
+        return used / self.sites, np.stack([v + PLATFORM_SLL[b] for b, v in enumerate(over)], 1) / SLL_PER_BOUNDARY
 
     def scores(self, V):
         """[row]: Shape.score() of each as one number, its three parts one after the other."""
@@ -165,7 +170,7 @@ class Sets(Shape):
     def regions(self, state) -> dict:
         """{module instance: its region}."""
         a, r, Y, F, m, w = self.parts(np.array([state]))
-        def named(kind, z): return {f"{kind}{i}" if len(z) > 1 or kind not in ("wfeed", "merge", "writer") else kind: int(s) for i, s in enumerate(z)}
+        def named(kind, z): return {f"{kind}{i}" if len(z) > 1 or kind not in ("wfeed", "wload", "merge", "writer") else kind: int(s) for i, s in enumerate(z)}
         ports = {f"aload{g}_{i}": HBM_SLR for g in range(self.G * self.loaders) for i in range(self.masters)}
         return {**ports, **named("afeed", a[0]), **named("grp", r[0].ravel()), **named("wpace", r[0].ravel()), **named("drain", self.drains(Y)[0]),
-                **named("wfeed", F[0]), **named("merge", m[0]), **named("writer", w[0])}
+                **named("wfeed", F[0]), **named("wload", F[0]), **named("merge", m[0]), **named("writer", w[0])}

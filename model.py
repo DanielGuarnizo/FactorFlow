@@ -186,6 +186,8 @@ instead as `level.read_channels`, a list of dicts:
                      waits, so its fetching resumes only when the stall ends: its
                      latency grows by max(0, stall - time to fill the buffer).
                      Absent: the buffer is unbounded (the channel never waits).
+    extra_words      words that the hardware reads through this channel besides those
+                     the mapping counts, in all (a total, like `rounds`).
 
 Each channel takes words/bandwidth cycles plus rounds * extra_latency, with
 rounds = words/(words_per_txn*ports) unless stated; the level's read latency is
@@ -199,7 +201,7 @@ def readChannelsLatency(level, channels : list[dict], scaling : float, cc_per_al
     stall = 0.0 # cycles the stalling channels hold the consumer, per tile
     for ch in channels:
         covered.update(ch["operands"])
-        words = sum(getattr(level, f"{op}_reads") for op in ch["operands"])/scaling
+        words = (sum(getattr(level, f"{op}_reads") for op in ch["operands"]) + ch.get("extra_words", 0))/scaling
         transfer = words/ch["bandwidth"]
         if ch.get("stalls_consumer", False):
             transfer = max(transfer, cc_per_all_tiles)

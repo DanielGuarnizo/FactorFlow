@@ -215,25 +215,25 @@ doesn't know which designs were built or run, and never prefers or forbids one b
 
 FactorFlow minimises **execution time / free part of the board**: it looks for the largest speed x free board. The time is all
 the user waits, the host's start included. The free part is 1 - the design's share, which is the largest, over LUT, registers, DSP,
-BRAM, memory channels and wires, of what the design takes of the board, the vendor's shell included. A small array is slow and a
-large one leaves no board, so every layer has one best size. The objective is part of FactorFlow, not an option.
+BRAM, memory channels, wires and the current of the chip's core supply, of what the design takes of the board, the vendor's shell
+included. A small array is slow and a large one leaves no board, so every layer has one best size. The objective is part of FactorFlow, not an option.
 `design_space.py` gives the reasons.
 
 ### The search
 
-It is exact: every legal point's objective is computed. The target gives the resources of all the points of a structure at once,
-and the time each takes at best. The floorplan, the clock that follows from it and FactorFlow's mapping run are done for the
+It is exact: every legal point has a value of the objective that it can't beat, and none is left out for any other reason. The target
+gives the resources of all the points of a structure at once, and the time each takes at best. The floorplan, the clock that follows from it and FactorFlow's mapping run are done for the
 points in order of their objective, up to the first one that is worse than the best design built. `search.py` states the
 argument, and `tests/factorflow/test_search.py` compares it with the search that visits every point. The number of processes (at
 most 32, niced) never changes the result.
 
 | layer (M,C,P,Q,R,S) | designs that can be generated | whole command |
 |---|---|---|
-| 64,64,56,56,3,3 | 111.5 M | 27 s |
-| 128,128,28,28,3,3 | 156.9 M | 25 s |
-| 512,512,7,7,3,3 | 193.1 M | 54 s |
+| 64,64,56,56,3,3 | more than 27.2 billion | 12 min |
+| 128,128,28,28,3,3 | more than 42.2 billion | 18 min |
+| 512,512,7,7,3,3 | more than 44.4 billion | 43 min |
 
-(32 processes on a 64-thread machine with a load of about 35.)
+(32 processes on a 64-thread machine with a load of 40 to 90. "More than": designs in strips that could not win are not counted one by one.)
 
 ### Where things are
 

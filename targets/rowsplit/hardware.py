@@ -14,8 +14,11 @@ DRAIN_ACC_WORD = 8             # positions of an accumulator word on the grid
 STREAM_LAST_W = 16             # the shipped drain writes one output beat for each input beat of the last pass
 AFEED_MAX_K = 14               # positions of one iteration of the activation feeder, at most
 ADDS_PER_COL, MULS_PER_COL = 15, 16             # one column of a group: 16 products and their adder tree
+FUSED_SUM_BITS = 40            # a fused group's sum of a position, with its power, on the way to the drain
 CHAIN_ADDERS_PER_COL = 17      # the adders Bambu is allowed for a column that also adds the group before it
 FIFO_DEPTH = 32                # beats of every FIFO
+LOAD_BEATS = 8                 # of a feeder's ports together, that an iteration of its load takes from streams: load_beats()
+REQUEST_BEATS = 64             # a request of a port that is read as two streams: 4 KB, the most AXI allows
 CONTROL_REGISTERS = 3          # on the way of the start and of the reset to each module, where the links have registers
 DRAIN_MIN_ADDERS = 8
 
@@ -23,8 +26,10 @@ DRAIN_MIN_ADDERS = 8
 KNOB_DEFAULTS = {"link_bits": 0, "grp_ctrl": "nested", "linear": False, "wline_count": 4, "reduce": "drain",
                  "drain_body": "shipped", "grp_coalesce": False, "grp_fuse_write": False, "grp_zero_reset": False,
                  "grp_lut_adders": 0, "p_out": 1, "write_outstanding": 16, "afeed_memory": "unaligned", "unit_cycles": 1,
-                 "port_loaders": False, "m_groups": 1, "split": "", "col_positions": 1,
-                 "link_registers": False, "drains_per_word": 1}
+                 "port_loaders": False, "port_streams": False, "m_groups": 1, "split": "", "col_positions": 1,
+                 "link_registers": False, "drains_per_word": 1, "fused_sum": False,
+                 "fused_lut_lanes": 0, "drain_blocks": False, "narrow_links": False, "narrow_pixels": False, "shared_ports": False,
+                 "weights_on_demand": False, "one_state": False, "one_state_ports": False, "strips": 1, "slower": 0}
 
 
 def knob(p: dict, k: str):
@@ -39,8 +44,44 @@ def is_chain(p: dict) -> bool:
     return knob(p, "reduce") == "chain"
 
 
+def pixels_in_halves(p: dict) -> bool:
+    """Whether the two positions of a pair go to the groups one after the other. Groups of one state take them so."""
+    return knob(p, "narrow_pixels") or knob(p, "one_state")
+
+
+def halved(p: dict) -> bool:
+    """Whether something beside an activation feeder cuts its words in halves: one of one state gives the positions one by one itself."""
+    return pixels_in_halves(p) and not knob(p, "one_state_ports")
+
+
+def sums_in_blocks(p: dict) -> bool:
+    """Whether a drain's sums wait for the next pass in block RAM. Those of a drain of one state do: it has them in a FIFO beside it."""
+    return knob(p, "drain_blocks") or knob(p, "one_state")
+
+
+def zero_pass(p: dict) -> bool:
+    """Whether the groups take a pass of zeros after the last weights: they ask for a word in every iteration, and one of one state doesn't."""
+    return knob(p, "weights_on_demand") and not knob(p, "one_state")
+
+
+def output_pieces(p: dict) -> int:
+    """The positions of a drain's output word."""
+    return OUTPUT_BEAT_POSITIONS // knob(p, "drains_per_word")
+
+
 def layer_dims(wl: dict) -> tuple:
     return tuple(wl[k] for k in ("M", "C", "P", "Q", "R", "S"))
+
+
+def strip(p: dict, wl: dict) -> dict:
+    """The layer of one start of the kernel: so many rows of the output, and those of the input that they need. The last strip can have rows
+    below the layer's. Everything about the hardware follows from this layer; the target's own functions get the whole one."""
+    return wl if knob(p, "strips") == 1 else {**wl, "P": -(-wl["P"] // p["strips"])}
+
+
+def simulated(p: dict) -> dict:
+    """Point p on the layer of its simulation: two strips are enough, because the hardware doesn't know how many there are."""
+    return {**p, "strips": 2} if knob(p, "strips") > 2 else p
 
 
 def group_modules(p: dict) -> int:
@@ -48,14 +89,36 @@ def group_modules(p: dict) -> int:
     return p["groups"] * knob(p, "m_groups")
 
 
+def group_dsps(p: dict) -> int:
+    """The DSPs of a compute group whose sums are fused: one a product for its larger part, and one for the smaller parts of two channels'
+    products, or for the last of an odd number, except in the lanes that make them in LUTs."""
+    return knob(p, "col_positions") * (LANES * p["cols"] + (LANES - knob(p, "fused_lut_lanes")) * ((p["cols"] + 1) // 2))
+
+
 def out_cols(p: dict) -> int:
     """The output channels computed at once."""
     return p["cols"] * knob(p, "m_groups")
 
 
+def shared_ports(p: dict) -> int:
+    """The memory ports that bring the pixels of an activation feeder and, behind them, the weights of a weight feeder: with
+    shared_ports as many as there are of both."""
+    return min(p["groups"] * p["masters_per_afeed"], p["p_w"]) if knob(p, "shared_ports") else 0
+
+
 def bundles_of(p: dict) -> int:
-    """Memory ports: the activation feeders', one for each weight feeder and one for each writer."""
-    return p["groups"] * p["masters_per_afeed"] + p["p_w"] + knob(p, "p_out")
+    """Memory ports: the activation feeders', one for each weight feeder, unless they share it, and one for each writer."""
+    return p["groups"] * p["masters_per_afeed"] + p["p_w"] - shared_ports(p) + knob(p, "p_out")
+
+
+def weight_feeders(p: dict) -> bool:
+    """Whether modules deal out the weights: not if they come as a stream, every port's are for one group and pixels don't come first."""
+    return not knob(p, "port_streams") or group_modules(p) > p["p_w"] or shared_ports(p) > 0
+
+
+def port_beats(p: dict, wl: dict, chunks: int) -> int:
+    """The beats each memory port of an activation feeder reads, for `chunks` chunks."""
+    return -(-chunks * input_pixels(p, wl) // p["masters_per_afeed"])
 
 
 def output_words(p: dict, n_pos: int) -> tuple:
@@ -64,6 +127,41 @@ def output_words(p: dict, n_pos: int) -> tuple:
     share = knob(p, "drains_per_word")
     joined = drains_of(p) // knob(p, "p_out")
     return 32 * LANES // share, -(-n_pos * share // OUTPUT_BEAT_POSITIONS), -(-joined // share)
+
+
+def port_word(p: dict) -> int:
+    """The memory words that a merge gives a port's own stream together: a loop writes a FIFO once in two cycles, so two of them, if
+    a word of every drain makes an even number. One of one state writes in every cycle."""
+    joined = -(-(drains_of(p) // knob(p, "p_out")) // knob(p, "drains_per_word"))
+    return 1 if joined % 2 or knob(p, "one_state_ports") else 2
+
+
+def merge_word(p: dict) -> int:
+    """The bits of the word a merge writes: a memory word, or with port_streams port_word() of them, each with a mark for the last
+    one of a request."""
+    return port_word(p) * (32 * LANES + 1) if knob(p, "port_streams") else 32 * LANES
+
+
+def pieces(p: dict, wl: dict) -> dict:
+    """{what a link carries: the pieces it sends a word in}: "sums" of a group for a drain, "weights" to a group, "outputs" of a drain,
+    "beats" from a merge to its port, "pixels" of an activation feeder. With narrow_links as many as cycles pass between two words, so
+    that so many times fewer wires do; else 1. A pass brings a group one word of weights for each output channel, and with one_state_ports
+    its share of a chunk's pixels goes before them over the same port. An activation feeder writes two words in two cycles, and then none
+    in two: with narrow_pixels what sends them holds one of them, and they go in halves. With one_state a drain gives an output word
+    position by position."""
+    pixels, one = {"pixels": AFEED_PACK if pixels_in_halves(p) else 1}, {"outputs": output_pieces(p)} if knob(p, "one_state") else {}
+    if not knob(p, "narrow_links"):
+        return {**dict.fromkeys(("sums", "weights", "outputs", "beats"), 1), **pixels, **one}
+    share, free = knob(p, "drains_per_word"), column_positions(p, wl)
+    if knob(p, "one_state_ports") and shared_ports(p):
+        _, ppg, nch, _ = groups_of(layer_dims(wl), p["groups"], knob(p, "split"))
+        free -= input_pixels(p, wl) * nch / ppg
+
+    def cut(bits, cycles):
+        return max(k for k in (1, 2, 4, 8) if k <= max(1, cycles) and bits % k == 0)
+    return {"sums": 1 if knob(p, "one_state") else cut(link_words(p)[0], AFEED_PACK), "weights": cut(32 * LANES, free // p["cols"]),
+            "outputs": cut(32 * LANES // share, OUTPUT_BEAT_POSITIONS // share),
+            "beats": port_word(p) if knob(p, "port_streams") else 1, **pixels, **one}
 
 
 def writer_step(beats: int) -> int:
@@ -146,6 +244,14 @@ def row_gap(p: dict, wl: dict) -> int:
     return (1 - S) % n if (S - 1).bit_length() < n.bit_length() - 1 else 0
 
 
+def load_beats(p: dict, wl: dict) -> int:
+    """The beats of its ports together that one iteration of a feeder's load takes: one for every memory its pixels are dealt to, or one
+    of each port. As a loop takes a cycle for each beat of a port and one more, 8 where the ports are streams, which bring a beat a cycle;
+    not in memories with places left empty, which are loaded row by row."""
+    step = max(AFEED_PACK * knob(p, "col_positions") if knob(p, "afeed_memory") == "parity" else 1, p["masters_per_afeed"])
+    return step if not knob(p, "port_streams") or row_gap(p, wl) else max(step, LOAD_BEATS)
+
+
 def turns(p: dict, wl: dict) -> int:
     """How many different turns the pixels of a word need in a feeder of memories by the address modulo n: row_gap()."""
     n, S = AFEED_PACK * knob(p, "col_positions"), wl["S"]
@@ -168,15 +274,17 @@ def input_pixels(p: dict, wl: dict) -> int:
 
 # ---------------------------------------------------------------- the links and the drains
 def link_words(p: dict) -> tuple:
-    """(bits of a group -> drain word, words of a block)."""
-    block = 32 * p["block_W"]
+    """(bits of a group -> drain word, words of a block). A group of one state gives a position a cycle, and that is its word."""
+    if knob(p, "one_state"):
+        return FUSED_SUM_BITS, 1
+    block = (FUSED_SUM_BITS if knob(p, "fused_sum") else 32) * p["block_W"]
     bits = knob(p, "link_bits") or block
     return bits, block // bits
 
 
 def drain_beat(p: dict) -> int:
     """Positions of a drain's input word."""
-    return link_words(p)[0] // 32
+    return p["block_W"] // link_words(p)[1]
 
 
 def drain_inputs(p: dict) -> int:
@@ -236,6 +344,12 @@ def groups_of(layer: tuple, G: int, split: str = "") -> tuple:
 def group_pairs(wl: dict, G: int, split: str = "") -> list:
     """[[[chunk, r, s], ...] for each group], each group's pairs in pass order."""
     return [[list(t) for t in pairs] for pairs in groups_of(layer_dims(wl), G, split)[0]]
+
+
+def chunk_passes(p: dict, wl: dict) -> list:
+    """The passes of a group of output channels that are the first to need a chunk of their activation feeder, one for each."""
+    chunks = [c for c, _, _ in group_pairs(wl, p["groups"], knob(p, "split"))[0]]
+    return [chunks.index(c) for c in dict.fromkeys(chunks)]
 
 
 def slots(pairs) -> list:

@@ -25,7 +25,7 @@ from search import search
 
 FILES = ("ff_arch.json", os.path.join("check", "ff_arch.json"), "SUMMARY.txt", "search.json")
 CONFIG_KEYS = ("workload", "precision", "board")
-NAMES = {"lut": "LUT", "ff": "registers", "bram": "BRAM", "dsp": "DSP", "bundles": "channels", "uram": "URAM"}
+NAMES = {"lut": "LUT", "ff": "registers", "bram": "BRAM", "dsp": "DSP", "bundles": "channels", "uram": "URAM", "milliamps": "core mA"}
 
 
 # ------------------------------------------------------------------ the request
@@ -162,10 +162,10 @@ def table(head: list, rows: list) -> list:
 def design_row(name: str, e: dict) -> list:
     r = e["resources"]
     return [name, f"{e['time_ms']:.4f}", f"{e['share']:.1%}", f"{OBJECTIVES[OBJECTIVE](e['time_ms'], e['share']):.4f}", f"{e['clock_mhz']:g}",
-            *(f"{r[k]:,}" if k in r else "-" for k in ("lut", "ff", "bram", "dsp", "bundles"))]
+            *(f"{r[k]:,}" if k in r else "-" for k in ("lut", "ff", "bram", "dsp", "bundles", "milliamps"))]
 
 
-HEAD = ["", "time [ms]", "share", "time / free", "MHz", "LUT", "registers", "BRAM", "DSP", "channels"]
+HEAD = ["", "time [ms]", "share", "time / free", "MHz", "LUT", "registers", "BRAM", "DSP", "channels", "core mA"]
 
 
 def summary(cfg: dict, prov: dict, won: dict, best: dict, small, rule) -> str:
@@ -192,13 +192,14 @@ def summary(cfg: dict, prov: dict, won: dict, best: dict, small, rule) -> str:
                   for r, s in best["shares"].items()])
     # ---- why it won
     c = won["counts"]
+    many = "more than " * bool(c.get("structures with less memory")) + f"{c['points']:,}"
     out += ["", "Why this design"]
     if prov["objective"] == OBJECTIVE:
         out += ["  The objective is the smallest time / free part of the board, that is the largest speed x free board: the whole time,",
                 "  the host's start included, and what the whole design, the shell included, leaves of the board (1 - its share).",
-                f"  Of {c['points']:,} designs that can be generated, this one has the smallest."]
+                f"  Of {many} designs that can be generated, this one has the smallest."]
     else:
-        out += [f"  The objective is {prov['objective']}: the smallest of {c['points']:,} designs that can be generated."]
+        out += [f"  The objective is {prov['objective']}: the smallest of {many} designs that can be generated."]
     out += table(HEAD, [design_row("chosen: " + best["key"], best)])
     if won["arrays"]:
         out += ["", "The smallest time / free board of each array size (best sizes first)"]

@@ -15,9 +15,10 @@ which is the largest speed x free board. The time is the whole time the user wai
 what the design leaves of the board, 1 - its share. The share is the largest, over everything the board can run out of, of what
 the whole design takes of it, the vendor's shell included, against what a design can use of it: a chip is full before its last
 LUT is taken, and the board says at which part (usable, boards/board.py). What it can run out of is the board's share_resources
-(LUT, registers, DSP, BRAM, memory channels) and the wires: of the region that needs most of its own, and of the boundary between
-two regions that is crossed most. Adding the resources up instead of taking the largest would let a resource hardly used hide the
-one that is running out.
+(LUT, registers, DSP, BRAM, memory channels, the current of the chip's core supply) and the wires: of the region that needs most of
+its own, and of the boundary between two regions that is crossed most. The current is the largest share of a kernel with a fast clock
+and few LUTs a PE: it grows with the MACs a second, whatever unit does them. Adding the resources up instead of taking the largest
+would let a resource hardly used hide the one that is running out.
 
 Why a product of two gains. Each aim is a gain with a zero of its own: a design that never ends has no speed, and one that takes
 all it can use saves no board. The product is zero at both ends, and between them it treats the two alike: 1% more speed is worth
@@ -63,6 +64,9 @@ THE TARGET MODULE (a Python file; its numbers live there, as data)
     ARRAY                                 the parameters of a structure that give the array's size: the search is
                                           split by them, and the summary shows the best design of each size
     arrays(space, workload) -> [{name: value}]      optional: the sizes to search, instead of every combination of their values
+    SAVES = (name, resources)             optional: a parameter of the structures that only saves these resources, with each later value.
+                                          structures() gives those that differ only in it one after the other, and a grid's .least_ms is
+                                          a time that none of the later ones beats: the search looks at them only where they could win
 
 BUDGET: what a design can use of the board's device, plus its fixed_limits (e.g. AXI bundles).
 

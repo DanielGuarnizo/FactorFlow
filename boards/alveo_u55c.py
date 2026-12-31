@@ -15,8 +15,10 @@ ALVEO_U55C = Board(
     shell={"lut": 107_889, "ff": 136_116, "dsp": 4, "bram": 198},
     hbm_banks=8,
     usable=USABLE,
-    fixed_limits={"bundles": 32},       # the HBM's 32 pseudo-channels, one for each AXI bundle
+    # the HBM's 32 pseudo-channels, one for each AXI bundle; the platform's budget for the current of the chip's core supply
+    fixed_limits={"bundles": 32, "milliamps": 100_000},
 )
+CLOCK_STEP, CLOCK_MAX = 5, 295          # MHz: the card sets a kernel's clock in these steps; its shell is timed for 300 and Vivado for less
 
 # ---- the regions: three dies (SLRs) in a column, the HBM below the first. Their sites, and the wires across a boundary
 N_SLR, HBM_SLR = 3, 0
@@ -37,3 +39,11 @@ PLATFORM_WIRE_PER_BUNDLE = 209_000                  # what a memory port takes i
 def platform(bundles: int) -> tuple:
     """(LUT, DSP, block RAM) of each region that the kernel doesn't use but can't have either."""
     return tuple((lut + PLATFORM_LUT_PER_BUNDLE * bundles * (s == HBM_SLR), dsp, bram) for s, (lut, dsp, bram) in enumerate(PLATFORM))
+
+# ---- the current of the core supply (VCCINT), in mA: what the card draws while its kernel waits
+CORE_VOLTS, IDLE_MILLIAMPS = 0.85, 12_200
+
+
+def core_milliamps(kernel: float) -> float:
+    """What the whole chip draws, with a kernel that draws so much."""
+    return IDLE_MILLIAMPS + kernel

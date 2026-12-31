@@ -180,7 +180,8 @@ def pickBestPermsIteratively(arch : Arch) -> None:
         
         if len(dims_not_at_one) == 2: # two dimension iterated, pick the best order between them
             dims_at_one = [dim for dim in arch.coupling.dims if level.factors.dimProduct(dim) == 1]
-            candidate_perms = [dims_at_one + dims_not_at_one, dims_at_one + dims_not_at_one[::-1]]
+            fixed = [dim for dim in level.dataflow_constraints if dim in dims_not_at_one]
+            candidate_perms = [dims_at_one + fixed] if len(fixed) == 2 else [dims_at_one + dims_not_at_one, dims_at_one + dims_not_at_one[::-1]]
         elif len(dims_not_at_one) < 6: # some dimensions not iterated, check equi-dataflow matches
             candidate_perms = candidate_perms_per_mem_level[i]
             candidate_perms = filterEquiDataflowPerms(level, arch.coupling, candidate_perms, in_matters, w_matters, out_matters)

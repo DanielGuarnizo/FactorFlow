@@ -17,5 +17,5 @@ class Board:
     shell: dict                     # what the vendor's shell takes of it, before the accelerator gets anything
     hbm_banks: int                  # memory banks a kernel with 32-bit addresses can reach
     usable: dict = field(default_factory=dict)          # {resource: the part of the device's a design can use}, all of it if not named
-    fixed_limits: dict = field(default_factory=dict)    # what is not a part of the device: memory channels
-    share_resources: tuple = ("lut", "ff", "dsp", "bram", "bundles")
+    fixed_limits: dict = field(default_factory=dict)    # what is not a part of the device: memory channels, the current of its core supply
+    share_resources: tuple = ("lut", "ff", "dsp", "bram", "bundles", "milliamps")
