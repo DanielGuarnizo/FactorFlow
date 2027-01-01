@@ -19,3 +19,4 @@ class Board:
     usable: dict = field(default_factory=dict)          # {resource: the part of the device's a design can use}, all of it if not named
     fixed_limits: dict = field(default_factory=dict)    # what is not a part of the device: memory channels, the current of its core supply
     share_resources: tuple = ("lut", "ff", "dsp", "bram", "bundles", "milliamps")
+    watts: object = None            # {resource: how much a design needs} -> the power of the whole card while it runs, if it was measured

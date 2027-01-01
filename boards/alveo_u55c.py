@@ -17,6 +17,7 @@ ALVEO_U55C = Board(
     usable=USABLE,
     # the HBM's 32 pseudo-channels, one for each AXI bundle; the platform's budget for the current of the chip's core supply
     fixed_limits={"bundles": 32, "milliamps": 100_000},
+    watts=lambda resources: card_watts(resources),
 )
 CLOCK_STEP, CLOCK_MAX = 5, 295          # MHz: the card sets a kernel's clock in these steps; its shell is timed for 300 and Vivado for less
 
@@ -47,3 +48,12 @@ CORE_VOLTS, IDLE_MILLIAMPS = 0.85, 12_200
 def core_milliamps(kernel: float) -> float:
     """What the whole chip draws, with a kernel that draws so much."""
     return IDLE_MILLIAMPS + kernel
+
+
+# ---- the power of the whole card, in W: what it draws while its kernel waits, and what for each W more in the chip's core, the losses of the regulators and the memory included
+IDLE_WATTS, WATTS_PER_CORE_WATT = 26.8, 1.15
+
+
+def card_watts(resources: dict) -> float:
+    """What the card draws while a design with these resources runs. FactorFlow reports the energy of a run, and doesn't choose by it (design_space.py)."""
+    return IDLE_WATTS + WATTS_PER_CORE_WATT * CORE_VOLTS * (resources["milliamps"] - IDLE_MILLIAMPS) / 1e3

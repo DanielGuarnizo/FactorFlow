@@ -8,6 +8,7 @@ One of the hardware families FactorFlow can choose from. The search knows no har
 | `target.py` | the parameters of a point, the limits of what can be built, FactorFlow's architecture of a point, the simulation's layer |
 | `hardware.py` | what a point is as hardware for a layer: positions of a pass, words of a link, the groups' share of the reduction |
 | `cost.py` | what it costs: cycles, resources, and the clock it reaches (`clock_of`) |
+| `bound.py` | what no mapping of a layer can beat with this family's PEs, whether it can be built or not |
 | `floorplan.py` | where its modules sit, and what that asks of the chip's routing (`routing_of`) |
 | `flow.py` | the word counts of the position flow |
 | `spec.py` | the specification the next step builds from |
@@ -20,7 +21,7 @@ number was obtained, and the error of every prediction.
 
 G groups of 16 lanes on the rows, `cols` columns. In one pass a group computes one (chunk of 16 input channels, tap of the
 kernel) pair of the reduction, for `cols` output channels at once, over all the positions of the output, two a cycle. An
-activation feeder for each group holds the group's part of the input, `p_w` weight feeders bring each pass's weights, a drain
+activation feeder for each group, or for several, holds their part of the input, `p_w` weight feeders bring each pass's weights, a drain
 for each column adds up the groups and accumulates the passes, and `p_out` merges, each with a writer and a memory port,
 bring the results to memory. The parameters are listed at the top of `target.py`.
 
@@ -98,14 +99,57 @@ time by which a pass's pixels and weights come later than one a cycle (`cost.lat
 beat and not two; and the drains need no word at the end that empties it. In these modules, and in the groups and drains beside them, a counter has the
 bits it needs, where Bambu gives any other integer 32.
 
-**Tiles of the output's rows** (`strips` = n; with `one_state_ports`). The memories of a design hold the input of all the positions that
-a pass computes, and for each column a sum of every one of them: with large feature maps more than the chip has. So the mapping can cut P into n tiles, outside
+**Taps that share a stream of pixels** (`taps_per_afeed` = T; with `one_state_ports`). Groups that compute different taps of the filter for the same chunk need
+the same pixels, each a few places later than the one before. So one feeder can serve T of them, one stream for the taps of a row of the filter: every group
+takes from it the pixels of its own window (`skip` in the specification), and a pass lasts the few cycles longer that the windows of a row lie apart. The pixels
+are in memory once instead of T times, over T times fewer ports. A feeder that serves several rows of the filter reads a pixel of each in every cycle, so its
+memory is in as many banks: row h of the input lies in bank h mod their number, and what the banks give is turned to the taps that need it.
+
+**Any number of input channels** (`lanes`). A pixel has the c channels that are computed at once, 16 at most: a layer whose channels don't come in whole chunks of 16
+has smaller chunks or a few channels of zeros, whichever takes fewer passes. A single chunk can also have fewer channels than that, any divisor of theirs up to 8 (the fourth number of `split`): the products
+of a group are then those of more taps and the passes more, and with 1 the input channels aren't computed in parallel at all. The products of a feeder's taps, c x T of them a column, are dealt to the fewest groups
+of at most 16 lanes, one tap after the other, so that a group can have some of several taps (`shares()`, `packed()`). For c of 8 or less a memory word
+holds several pixels, which the feeder puts away one by one.
+
+**Several rows of the output at once** (`out_rows` = n; with `one_state_ports`). With P: n in `SARows` the array computes n rows of the output at the same time: n sets of
+the columns, whose groups have the same weights and pixels one row of the input further down. A word of weights goes to the n groups at once, so there are
+no more ports or feeders for them, and a pass is n times shorter. A layer with few output channels can use a large array only so. A feeder reads
+n + R - 1 rows of the input in every cycle instead of R, in as many banks; tap r of output row p + n needs the same row of the input as tap r + n of row p, so they
+share a stream. The n groups also share the wires of their weights, and the registers on the way: a word crosses a boundary of the chip once. The drains of set k x n + o hold rows o, n + o, 2n + o ... of the output, in the memory as they would lie as output channels.
+
+**Several positions of a row at once** (`out_columns` = N of 1, 2, 4 or 8; with `one_state_ports` and a wide store). With Q: N in `SARows` N positions side by side are computed at the same
+time, again by as many sets of groups with the same weights: set n has the columns n, N + n, 2N + n ... of the output. A feeder reads N neighbouring pixels of a row as one wide
+pixel. Tap s of position Nk + n takes pixel (n + s) mod N of a wide one, and the wide one (n + s) div N places after the k-th: always the same wires, and a window of its own,
+as without N. Where the columns of the filter aren't all computed at once, a pass whose first tap is in column s begins at wide pixel s div N, and the feeder turns the N pixels of each
+by s mod N places (`columns_turn()`), as it turns the banks for the rows: the places that come round take theirs a cycle later. With both, P and Q, a pixel serves the taps of
+all the positions around it in the same cycle.
+
+**Wide stores** (`wide_store` = w, 1 to 8; with `one_state_ports`). A short pass over many positions waits for its pixels: one memory port brings a word in a
+cycle. With w a feeder has w ports, and puts all the pixels of their w words away in one cycle, in a word of its memory that is as wide (w = 1: all those of one word,
+where 0 puts them away one by one). Of the word that it reads it then takes one pixel. Every row of the input begins a new word. The pixels of a word can be any number: 3 of 3 ports,
+or 15 of 3 ports that bring 5 pixels of 3 channels each. Its places are those of the next power of two, so that the lowest bits of a pixel's place still say which one of its word it is,
+and the feeder passes over those that are left.
+
+**Tiles of the output's rows, in one start** (`tiles` = n; with `one_state_ports`). P cut into n tiles outside the other loops, as with `strips` below, but the kernel goes
+from one to the next by itself. A feeder keeps the R - 1 rows that a tile shares with the next, in a ring of rows, and takes the new ones in while it computes, so
+nothing is read twice but the weights, and nothing starts anew. The host lays the pixels of a tile behind the weights of the first pass that needs them, where they
+share a port.
+
+**The order of the loops** (`m_inside`; with `one_state_ports`). What the array doesn't compute at once of M, in blocks, and of C, R and S, in passes over the positions, runs one after the
+other, and the order says which operand waits on the chip. With the blocks outside (`M` in `DRAM`) every block needs the whole input again: the feeders hold all its chunks, the
+drains the sums of one block. With the blocks inside (`M` in `Acc`) a chunk of the input is done with before the next one comes: the feeders hold it and the next one, the drains the
+sums of all the blocks. No part is of another kind for it: a feeder goes from chunk to chunk as it goes from tile to tile, and takes each pass so many times; a drain has so
+many times the positions (`feeder_loops()`, `drain_loops()`). The input then comes evenly over the whole run and the outputs all at its end; with the blocks outside it is the other way
+round. With tiles of P the feeders still hold all the chunks, because they keep the rows that the next tile needs of each.
+
+**Strips of the output's rows** (`strips` = n; with `one_state_ports`). The memories of a design hold the input of all the positions that
+a pass computes, and for each column a sum of every one of them: with large feature maps more than the chip has. So the mapping can cut P into n parts, outside
 all its other loops (`DRAM`): strips of rows, computed one after the other as layers of their own, each by a start of the kernel. The size of the
 tile gives the size of the memories. It costs time: the R - 1 rows of the input at the border of two strips are read twice, the weights are read again
 for every strip, and every strip starts anew. In the host's buffers the strips' data lie one after the other, each strip's as a
-whole layer's would, and a start gets their addresses. More strips only make the memories smaller. What a design can reach at best in any number of
-them is known from the one without: the same time, with its memories for nothing. The search looks at them only where a design that good could win
-(`SAVES`, `Grid.least_ms`, `search.py`).
+whole layer's would, and a start gets their addresses. More strips only make the memories smaller. The designs that differ only in how the
+layer is cut are one family: the search first asks what none of them beats, and looks at them one by one only where a design that good could win (`CUTS`, `families()`,
+`least()`, `search.py`).
 
 **Shared memory words** (`drains_per_word` = N of 1, 2, 4 or 8, the flow's drains only). N drains each send 512/N bits of a memory
 word, instead of a whole word each, and the merge joins them. The links and FIFOs between them are N times narrower, and the merge
@@ -127,7 +171,12 @@ before the first pass: one pair for every column's weights and one more, instead
 `legal()` refuses a point only when the generator can't write it, and says why: the reduction doesn't divide among the groups, a
 word doesn't divide a block, a request is longer than 4 KB, two forms of a module exclude each other. What only a floorplan tells
 is checked when the point is built: a region needs more LUTs, DSPs, block RAM or wires than a design can use and still reach its
-clock (`USABLE` of the board, `WIRE_PEAK`), or a boundary more wires than it has.
+clock (`USABLE` of the board, `WIRE_PEAK`), or a boundary more wires than it has. Before it is built the search asks what share of the wires every floorplan of
+the point takes, however its groups are dealt to the regions (`no_floorplan_beats()`): most points that fit nowhere are refused there, without a floorplan.
+
+Nothing else limits the mapping but the kinds of modules there are. How much that costs is known for every layer: `bound.py` gives a value of the objective that no
+mapping of it goes below, whatever loops run in parallel, in whatever tiles and order, if what brings the PEs their numbers cost nothing. `SUMMARY.txt`
+says how far above it the choice lies. The mappings that can't be generated yet could win no more than that.
 
 ## The models
 
@@ -158,7 +207,7 @@ picks, the smallest one on which every module is built as for the full layer.
 | `pe` | `kind` (vendor, bambu); `splice`: the floating-point cores replaced after HLS, for each module |
 | `clock` | `kernel_mhz`, the clock to ask for; `bambu`: release, device, clock period, flags, unit limits |
 | `array` | groups, columns, sets of groups if there are several (`m_groups`), lanes, multiply-accumulate units, `rows_split`, block length |
-| `schedule` | positions a pass, output-channel groups, pairs a group, passes |
+| `schedule` | positions a pass, output-channel groups, pairs a group, passes; `blocks_inside`: the blocks of output channels, if they are inside the reductions |
 | `index_map` | which group, pass, lane, column and position computes what, as formulas with this point's numbers |
 | `modules[]` | for each kind of module: its instances (an activation feeder's with its `chunks` and `pairs`), its variants, its `params` |
 | `fifos[]` | every link: `from`, `to`, `width_bits`, `depth`; `regions`: those it passes, if it has a register in each; how its words go over, where that is not plainly one by one (`src/bambu/assemble.py`): `pieces`, `in_pieces`, `burst`, `ahead`, `valid_bit`, `on_demand`; a module's link to itself: `held`, `shown` or `stored` words |

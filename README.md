@@ -221,19 +221,25 @@ included. A small array is slow and a large one leaves no board, so every layer 
 
 ### The search
 
-It is exact: every legal point has a value of the objective that it can't beat, and none is left out for any other reason. The target
-gives the resources of all the points of a structure at once, and the time each takes at best. The floorplan, the clock that follows from it and FactorFlow's mapping run are done for the
-points in order of their objective, up to the first one that is worse than the best design built. `search.py` states the
-argument, and `tests/factorflow/test_search.py` compares it with the search that visits every point. The number of processes (at
-most 32, niced) never changes the result.
+It is exact: no legal point is left out but for a value of the objective that it can't beat and that is worse than a design that can be built. The array sizes
+are searched one by one, in the order of such bounds. In a size the target gives bounds for families of structures, then for each structure, then all the points of a structure at
+once, with their resources and the time each takes at best, then the wires that every floorplan of a point takes. The floorplan itself, the clock that follows from it and FactorFlow's
+mapping run are done only for the points that are left, best first. `search.py` states the argument, and `tests/factorflow/test_search.py` compares it with the search that visits
+every point. It also gives the best design of each of the next best array sizes. The number of processes (at most 32, niced) never changes the result. A size of which no design could be built within 300 tries is listed without one.
 
-| layer (M,C,P,Q,R,S) | designs that can be generated | whole command |
-|---|---|---|
-| 64,64,56,56,3,3 | more than 27.2 billion | 12 min |
-| 128,128,28,28,3,3 | more than 42.2 billion | 18 min |
-| 512,512,7,7,3,3 | more than 44.4 billion | 43 min |
+`no_mapping_beats` in the output is a bound of another kind: what no mapping of the layer could beat with these PEs, whether the generator can build it or not. It says how much there
+could still be to win.
 
-(32 processes on a 64-thread machine with a load of 40 to 90. "More than": designs in strips that could not win are not counted one by one.)
+| layer (M,C,P,Q,R,S) | array sizes | of them searched for the choice | whole command |
+|---|---|---|---|
+| 64,64,56,56,3,3 | 25,456 | 322 | 36 s |
+| 128,128,28,28,3,3 | 29,468 | 436 | 73 s |
+| 512,512,7,7,3,3 | 26,123 | 703 | 64 s |
+| 16,3,224,224,3,3 | 24,232 | 1,615 | 231 s |
+| 1,64,256,256,3,3 | 1,782 | 610 | 123 s |
+| 6,1,28,28,5,5 | 1,824 | 568 | 19 s |
+
+(32 processes on a 64-thread machine with a load of 40 to 70.)
 
 ### Where things are
 

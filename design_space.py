@@ -54,19 +54,25 @@ THE TARGET MODULE (a Python file; its numbers live there, as data)
                                           when workload is the one the simulation runs
     describe(p, workload) -> [(name, value)]        the point in words, for SUMMARY.txt
     check_layer(p, workload) -> (workload, str)     the small layer the simulation runs, and the rule that chose it
-  for a large space (search.py needs both, or searches point by point)
-    structures(space, workload) -> iterator         the legal combinations of the parameters that decide the array
+    no_mapping_beats(workload, board) -> {score, time_ms, share, ...}       the smallest value of the objective that any mapping of the
+                                          layer could have with the family's PEs, whether legal() refuses it or not: the summary
+                                          says how far above it the choice is
+  for a large space (search.py needs them all, or searches point by point)
+    ARRAY                                 the parameters that give the array's size: the search is split by them, and the
+                                          summary shows the best design of each of the best sizes
+    families(space, workload) -> iterator           the legal STRUCTURES, that is the combinations of the parameters that decide the array and how it computes the layer,
+                                          in families: (some of the parameters, [the legal values of the others, {name: value}])
+    least_of_size(size, space, workload, board) -> [(ms, resources)]        what no design of an array size {name: value} beats: it is
+                                          as slow as one of the pairs or slower, and takes no less
+    least(family, space, workload, board) -> iterator       the same for a family, closer and closer and with more and more work: lists of
+                                          [(ms, resources)], one for all its structures or one for each
     grid(q, space, workload, board) -> Grid every point of structure q at once: .points (their number), .shape, .time_ms
                                           and .resources (arrays that broadcast to .shape), .point(i) (the point at flat
                                           index i). The resources must be build()'s, and the time never more than its:
                                           the search checks both on every point it builds. Optional: .wires, a share of the
-                                          wires that none of its floorplans goes below
-    ARRAY                                 the parameters of a structure that give the array's size: the search is
-                                          split by them, and the summary shows the best design of each size
+                                          wires that none of its floorplans goes below, and .wires_at(i), a closer one of one
+                                          point, infinite if it fits nowhere
     arrays(space, workload) -> [{name: value}]      optional: the sizes to search, instead of every combination of their values
-    SAVES = (name, resources)             optional: a parameter of the structures that only saves these resources, with each later value.
-                                          structures() gives those that differ only in it one after the other, and a grid's .least_ms is
-                                          a time that none of the later ones beats: the search looks at them only where they could win
 
 BUDGET: what a design can use of the board's device, plus its fixed_limits (e.g. AXI bundles).
 
@@ -85,7 +91,6 @@ import itertools
 import os
 import pickle
 import sys
-import time
 
 import numpy as np
 
@@ -224,10 +229,15 @@ def objective_of(need : dict, time_ms : float, board, objective : str = OBJECTIV
             "binding_resource": binding, "shares": shares}
 
 
+def order_of(e : dict) -> tuple:
+    """What a design is ranked by, smallest first: its score, then what it uses of all the resources together (their shares added up, the wires' apart),
+    rounded, so that float noise can't split a tie."""
+    return round(float(e["score"]), 9), round(sum(s for r, s in e["shares"].items() if r in e["resources"]), 9)
+
+
 def rank(entries : list) -> list:
-    """The entries, best first, each given its "rank" (1 = chosen): by score, then by what they use of all the resources
-    together, then by key (rounded, so float noise cannot split a tie)."""
-    out = sorted(entries, key=lambda e: (round(e["score"], 9), round(sum(e["shares"].values()), 9), e["key"]))
+    """The entries, best first, each given its "rank" (1 = chosen): in the order of order_of(), then of their keys."""
+    out = sorted(entries, key=lambda e: (*order_of(e), e["key"]))
     for i, entry in enumerate(out):
         entry["rank"] = i + 1
     return out
@@ -318,7 +328,7 @@ def mapper_settings():
 def explore(target, workload : dict, board, budget : dict, space : dict = None, objective : str = OBJECTIVE) -> dict:
     """The reference search: every point of the space, one after the other, each legal, within `budget`, then built and
     mapped; {"ranking", "counts", "excluded"}. search.py returns the same choice without visiting every point; a target
-    without structures() and grid() is searched here."""
+    without the functions for a large space is searched here."""
     space = space or target_params(target, workload)
     visit = (target.points(space, workload) if hasattr(target, "points") else
              (dict(zip(space, values)) for values in itertools.product(*space.values())))

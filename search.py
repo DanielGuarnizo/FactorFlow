@@ -1,37 +1,41 @@
 """
-THE SEARCH over a target's space (design_space.py): the design explore() would choose, without visiting every point.
+THE SEARCH over a target's space (design_space.py): the design explore() would choose, and the best one of each of the next best array sizes, without visiting every point.
 
-It is exact. A target with structures() and grid() gives the resources of every point of a structure at once, and the time
-each takes at best, so EVERY legal point has a score it can't beat, and nothing is left out because it looks bad. What is
-saved is the work a point's score doesn't need: its floorplan, with the clock that follows from it, and FactorFlow's
-mapping run. Points are taken best score first, and the search stops at the first score that is worse than that of the best
-design built so far. A point beyond it cannot be the best. Structures that differ only in a parameter that saves a few resources (the
-target's SAVES) have one such score together, and scores of their own only if a design that good could win.
+It is exact: nothing is left out because it looks bad, only what a bound shows that it can't win. Each is closer than the one before and more work: what no design of an
+array size beats (the target's least_of_size()), none of a family of structures and then none of one structure (least()), the score of a point on the grid of its
+structure, with its resources and the time it takes at best (grid()), the same with the wires that it takes wherever its modules sit (the grid's wires_at()), and what it really scores: its
+floorplan, the clock that follows from it, and FactorFlow's mapping run.
 
-Three passes, each split over worker processes:
-  1. every structure's best score, over its points that are within the budget;
-  2. the structures in that order: their points in score order, each built and mapped by FactorFlow. The best score found
-     is shared, so every worker stops as early as it can. The best design, and any with the same score, is found whatever
-     the number of workers and their order, and only those are kept, so the result doesn't depend on them;
-  3. for the report: the best design of each of the next array sizes, the same way.
-Every point that is built is compared with its grid: a target whose grid is wrong is refused.
+The search of ONE ARRAY SIZE always opens what has the best bound so far: a family gives its structures, a structure its points, and a point is built. It ends when the best design
+built comes before everything that is left. Of those with the same score (many, where the memory ports are the largest share) the one that uses the least of all resources together is
+the best (design_space.order_of()).
+
+The sizes are searched in the order of their bounds, each by one of the worker processes, in two rounds (behind one design of each of a few sizes, so that a good one is soon known):
+  1. until the next size can't have a design as good as the best one known. The workers share it, so each stops as early as it can;
+  2. for the report: until the next one can't be among the RUNNER_UPS best sizes after the chosen one. What the first round has shown of a size is its bound now.
+What comes before the designs in the result is always looked at, whatever the number of workers and their order, and only those are kept, so the result doesn't depend on them.
+Every point that is built is compared with its grid, and every bound with the next closer ones: a target where they are wrong is refused.
 """
 from __future__ import annotations
 
+import functools
+import heapq
 import itertools
 import multiprocessing
 import os
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 
-from design_space import OBJECTIVE, OBJECTIVES, TargetError, evaluate, explore, mapper_settings, rank, shares_of, target_params
+from design_space import OBJECTIVE, OBJECTIVES, TargetError, evaluate, explore, mapper_settings, order_of, rank, shares_of, target_params
 
 MAX_WORKERS = 32          # processes, at most: the machine is shared
 NICE = 10
-GRID_TOLERANCE = 1e-6     # how far a point's score may be below its grid's: rounding
-SLACK = 1 + 1e-5          # the window's margin on grid scores (their resources are rounded sums of floats)
-PROBES = 1_024            # structures of which one design is built before pass 2: some seconds
+GRID_TOLERANCE = 1e-6     # how far what a point really takes may be below its grid's: rounding
+SLACK = 1 + 1e-5          # the margin on bounds and on the scores of a grid (resources are rounded sums of floats)
+SCOUTS, SCOUT_TRIES, SCOUT_LOOKS = (32, 128), 4, 100        # array sizes of which one design is built before each round, how many are tried for it, and looked at
 RUNNER_UPS = 8            # array sizes in the report besides the chosen one
-RUNNER_UP_TRIES = 300     # points of one array size built for the report
+RUNNER_UP_TRIES = 300     # designs built for one of them that can't be as good as the chosen one
+NEVER = float("inf")
+NONE = NEVER, NEVER       # the order_of() of no design
 
 
 def default_workers() -> int:
@@ -42,68 +46,112 @@ def default_workers() -> int:
 _W = {}         # what every task of a worker shares: set once, by _start
 
 
-def _start(shared: dict, best):
+def _start(shared: dict, limit):
     os.nice(NICE)
-    _W.update(shared, best=best, memos={})
+    _W.update(shared, limit=limit, memos={})
 
 
-def _scores(q: dict, space: dict):
-    """(grid, flat array of the best scores its points can have; infinite over the budget, how many are over it)."""
-    g = _W["target"].grid(q, space, _W["workload"], _W["board"])
-    return g, *_scores_of(g)
+def _behind(score: float, used: float, limit: tuple) -> bool:
+    """Whether a point that scores at best `score` and uses `used` of all the resources together comes after a design whose order_of() is `limit`."""
+    return score > limit[0] * SLACK or round(score, 9) > limit[0] - 1e-10 and used > limit[1] + 1e-9
 
 
-def _scores_of(g, free: tuple = None):
-    """The scores of a grid's points, and how many are over the budget. free: resources that cost nothing here, nor do wires then, and the
-    time is the least of any later value (_scan())."""
+def _bound(pairs: list) -> float:
+    """A score that nothing beats which is as slow as one of these [(ms, resources)] or slower, and takes no less."""
+    return min((float(OBJECTIVES[_W["objective"]](ms, max(shares_of(needs, _W["board"]).values()))) for ms, needs in pairs), default=NEVER) / SLACK
+
+
+def _target() -> tuple:
+    return _W["target"], (_W["space"], _W["workload"], _W["board"])
+
+
+def _outlook(size: dict) -> float:
+    """What no design of an array size beats."""
+    target, args = _target()
+    return _bound(target.least_of_size(size, *args))
+
+
+def _structures(families: list, least: float, limit):
+    """(what none of its designs beats, structure) for the structures of some families, best first. Closer bounds are asked for only where the order depends on them, and not for what comes
+    after limit(): that gives (what none of the others' designs beats, None). least: a bound for all of them."""
+    (target, args), serial, heap = _target(), itertools.count(), []
+
+    def closer(bounds, pairs, q, cuts, more):        # the bounds of the structures q with these cuts, one for all or one for each; the next ones are as close at least
+        new = [_bound(x) for x in pairs]
+        bounds = bounds * (len(new) // len(bounds))
+        if any(x * SLACK < b for x, b in zip(new, bounds)):
+            raise TargetError(f"the target says that no design like {q} is better than {max(bounds)!r}, and then than {min(new)!r}")
+        heapq.heappush(heap, (min(new), next(serial), new, q, cuts, more))
+    for q, cuts in families:
+        more = target.least((q, cuts), *args)
+        closer([least], next(more), q, cuts, more)
+    while heap and heap[0][0] < NEVER:
+        if heap[0][0] > limit()[0]:
+            yield heap[0][0], None
+            continue
+        bound, _, bounds, q, cuts, more = heapq.heappop(heap)
+        if cuts is None:
+            yield bound, q
+        elif pairs := next(more, None):
+            closer(bounds, pairs, q, cuts, more)
+        else:
+            for cut, b in zip(cuts, bounds * (len(cuts) // len(bounds))):
+                heapq.heappush(heap, (b, next(serial), [b], {**q, **cut}, None, None))
+
+
+def _points(q: dict, bound: float, limit: tuple) -> tuple:
+    """(grid of structure q, its points that are within the budget and don't come after `limit`: [(score, resources used together, index)], best first)."""
     import numpy as np
-    w, share = _W, None
-    for r, v in shares_of(g.resources, w["board"]).items():
-        if r not in (free or ()):
-            share = v if share is None else np.maximum(share, v)
-    if free is None:
-        share = np.maximum(share, getattr(g, "wires", 0))
-    fits = np.ones((1,) * len(g.shape), bool)
-    for r, limit in w["budget"].items():
-        if r in g.resources and r not in (free or ()):
-            fits = fits & (g.resources[r] <= limit)
-    fits = np.broadcast_to(fits, g.shape)
-    score = np.where(fits, OBJECTIVES[w["objective"]](g.time_ms if free is None else g.least_ms, share), np.inf)
-    return score.ravel(), int((~fits).sum())
+    target, args = _target()
+    g = target.grid(q, *args)
+    shares = shares_of(g.resources, _W["board"])
+    fits = functools.reduce(np.logical_and, (g.resources[r] <= v for r, v in _W["budget"].items() if r in g.resources), np.ones((1,) * len(g.shape), bool))
+    share = np.maximum(functools.reduce(np.maximum, shares.values()), getattr(g, "wires", 0))
+    score = np.broadcast_to(np.where(fits, OBJECTIVES[_W["objective"]](g.time_ms, share), np.inf), g.shape).ravel()
+    if score.size and score.min() < bound:
+        raise TargetError(f"the target says that no design of {q} is better than {bound!r}, its grid {score.min()!r}")
+    near = np.flatnonzero(np.isfinite(score) & (score <= limit[0] * SLACK))
+    used = np.broadcast_to(sum(shares.values()), g.shape).ravel()[near]
+    return g, ((float(score[near[i]]), float(used[i]), int(near[i])) for i in np.lexsort((used, np.round(score[near], 9))))
 
 
-def _scan(space: dict) -> dict:
-    """Pass 1 on a part of the space: the structures with their best scores, [(score, structure, None)], and the counts.
-
-    A target can name a parameter that only saves a few resources (SAVES): a later value never makes a design faster than its grid's .least_ms.
-    structures() gives the structures that differ only in this parameter one after the other. The first gets its own score. The others get one
-    that none of them can beat, together, (score, the first structure, their values): that time, with those resources for nothing. The later
-    passes look at them only if a design with that score could win, so their points are not in the counts."""
-    out = {"structures": [], "points": 0, "over budget": 0}
-    name, saved = getattr(_W["target"], "SAVES", (None, ()))
-    for _, alike in itertools.groupby(_W["target"].structures(space, _W["workload"]), lambda q: [v for n, v in q.items() if n != name]):
-        q, *later = alike
-        g, score, over = _scores(q, space)
-        out["points"] += g.points
-        out["over budget"] += over
-        for least, values in [(score, None)] + [(_scores_of(g, saved)[0], [x[name] for x in later])] * bool(later):
-            if least.min() < float("inf"):
-                out["structures"].append((float(least.min()), q, values))
-    return out
-
-
-def _best_first(q: dict, values, space: dict, limit):
-    """(score on the grid, grid, index) of the points of an entry of _scan(), best first, as long as the score is at most limit()."""
+def _with_wires(g, i: int, score: float) -> float:
+    """What the point at index i of grid g, whose score is `score` there, scores at best with its wires: infinite if no floorplan fits."""
     import numpy as np
-    alike = [q] if values is None else [{**q, _W["target"].SAVES[0]: v} for v in values]
-    grids = [_scores(x, space)[:2] for x in alike]
-    starts, scores = np.cumsum([0] + [len(s) for _, s in grids]), np.concatenate([s for _, s in grids])
-    near = np.flatnonzero(np.isfinite(scores) & (scores <= limit()))
-    for i in near[np.argsort(scores[near], kind="stable")]:
-        if scores[i] > limit():
-            return
-        k = int(np.searchsorted(starts, i, side="right")) - 1
-        yield float(scores[i]), grids[k][0], int(i - starts[k])
+    wires = g.wires_at(i) if hasattr(g, "wires_at") else 0.0
+    return max(score, float(OBJECTIVES[_W["objective"]](float(np.broadcast_to(g.time_ms, g.shape).flat[i]), wires)) / SLACK) if wires < 1 else NEVER
+
+
+def _designs(families: list, least: float, limit, refused: list):
+    """(a score that it doesn't beat, resources used together, grid, index) of the points of some families (_structures()), best first, until all that are left come after limit(): then the score that none of
+    them beats, and no grid. Those whose wires fit in no floorplan go to `refused`: (score, resources used together, reason)."""
+    heap, serial, structures = [], itertools.count(), _structures(families, least, limit)
+    bound, q = next(structures, NONE)
+    while heap or bound < NEVER:
+        if heap and heap[0][0] < bound:
+            score, used, _, g, i, points = heapq.heappop(heap)
+            if _behind(score, used, limit()):
+                yield score, used, None, None
+                return
+            if points is None:
+                yield score, used, g, i
+                continue
+            closer = _with_wires(g, i, score)
+            if closer < NEVER:
+                heapq.heappush(heap, (round(closer, 9), used, next(serial), g, i, None))
+            else:
+                refused.append((score, used, "no floorplan of it fits the chip"))
+        elif bound > limit()[0]:
+            break
+        elif q is None:                # the limit has been raised since
+            bound, q = next(structures, NONE)
+            continue
+        else:
+            g, points = _points(q, bound, limit())
+            bound, q = next(structures, NONE)
+        if p := next(points, None):
+            heapq.heappush(heap, (round(p[0], 9), p[1], next(serial), g, p[2], points))
+    yield bound, NEVER, None, None
 
 
 def _check(g, i: int, least: float):
@@ -126,124 +174,147 @@ def _check(g, i: int, least: float):
     return e
 
 
-def _probe(entry: tuple, space: dict):
-    """The design of an entry with the best score on the grid: what it really scores is a first bound for pass 2."""
-    best = _W["best"]
-    for s, g, i in _best_first(*entry[1:], space, lambda: best.value):
-        r = _check(g, i, s)
-        if not isinstance(r, str):
-            with best.get_lock():
-                best.value = min(best.value, r["score"])
-        return
+def _tied(entries: list) -> list:
+    """The best of the entries, and those that are as good and use as much."""
+    ranked = rank(entries)
+    return [e for e in ranked if order_of(e) == order_of(ranked[0])]
 
 
-def _refine(entry: tuple, space: dict) -> dict:
-    """Pass 2 on one entry: its designs that can be as good as the best one known so far."""
-    best, found, refused = _W["best"], [], []
-    for s, g, i in _best_first(*entry[1:], space, lambda: best.value * SLACK):
-        r = _check(g, i, s)
-        if isinstance(r, str):
-            refused.append((s, r))
-            continue
-        found.append(r)
-        with best.get_lock():
-            best.value = min(best.value, r["score"])
-    return {"found": found, "refused": refused}
+def _families(size: dict) -> list:
+    return list(_W["target"].families({**_W["space"], **{n: [v] for n, v in size.items()}}, _W["workload"]))
 
 
-def _best_of(structures: list, space: dict) -> dict:
-    """Pass 3 on one array size: its best design (None if there is none), whether it is certain ("settled"; if not, it is
-    the best of the RUNNER_UP_TRIES points with the best scores on the grid), and the refusals, [(score, reason)]."""
-    best, refused, tries = None, [], 0
+def _lower(best: tuple) -> None:
+    """The limit that the workers share, if it comes after the order_of() of a design that one of them has found."""
+    with _W["limit"].get_lock():
+        _W["limit"][:] = min(tuple(_W["limit"]), best)
+
+
+def _scout(size: dict, lower: bool = True) -> tuple:
+    """The order_of() of one design of an array size, which lowers the limit: of the few that are the best by their bounds, the first that can be built. NONE if there is none."""
+    refused = []
+    for score, _, g, i in itertools.islice(_designs(_families(size), _outlook(size), lambda: tuple(_W["limit"]) if len(refused) < SCOUT_LOOKS else (-NEVER, 0), refused), SCOUT_TRIES):
+        if g is not None and not isinstance(r := _check(g, i, score), str):
+            if lower:
+                _lower(order_of(r))
+            return order_of(r)
+    return NONE
+
+
+def _best_of(size: dict, chosen: tuple = None, known: bool = False) -> dict:
+    """An array size's best design, and any that is as good and uses as much ("best"), unless they come after the limit that the workers share; the refusals ("refused"), [(score, used, reason)];
+    how many structures it has ("structures"); whether the best is certain ("settled"); and a score that none of its designs beats ("least"). chosen: in the second round,
+    the order_of() of the design that the search chooses, and after RUNNER_UP_TRIES designs the worker gives up, unless it is known that one can be built. In the first round the
+    workers look for the best of all, and every design that is found lowers the limit."""
+    families, tries, best = _families(size), 0, NONE
+    out = {"best": [], "refused": [], "structures": sum(len(cuts) for _, cuts in families), "settled": True}
 
     def limit():
-        return best["score"] * SLACK if best else float("inf")
-    for least, *entry in structures:
-        if least > limit():
+        return min(best, tuple(_W["limit"]))
+    for score, used, g, i in _designs(families, _outlook(size), limit, out["refused"]):
+        if g is None:
             break
-        for s, g, i in _best_first(*entry, space, limit):
-            if tries == RUNNER_UP_TRIES:
-                return {"best": best, "refused": refused, "settled": False}
+        if chosen and score > chosen[0] * SLACK:
+            if tries == RUNNER_UP_TRIES and not known:
+                out["settled"] = False
+                break
             tries += 1
-            r = _check(g, i, s)
-            if isinstance(r, str):
-                refused.append((s, r))
-            elif best is None or (r["score"], r["key"]) < (best["score"], best["key"]):
-                best = r
-    return {"best": best, "refused": refused, "settled": True}
+        r = _check(g, i, score)
+        if isinstance(r, str):
+            out["refused"].append((score, used, r))
+            continue
+        out["best"], best = _tied([*out["best"], r]), min(best, order_of(r))
+        if not chosen:
+            _lower(best)
+    return {**out, "least": min(score, limit()[0])}        # those that came after the limit were left out on the way
 
 
-def _count(refused: list, limit: float = float("inf")) -> dict:
-    """{reason: how many of the refusals [(score, reason)] have a score up to limit}."""
+# ------------------------------------------------------------------ the search
+def _in_turn(pool, workers: int, sizes: list, limit, args=lambda size: ()):
+    """(bound, size, its _best_of(size, *args(size))) for the sizes [(bound, size)], which are in the order of their bounds, until one comes after the limit."""
+    running, todo = {}, iter(sizes)
+    nxt = next(todo, NONE)
+    while True:
+        while nxt[0] < NEVER and nxt[0] <= limit[0] and len(running) < workers:
+            running[pool.submit(_best_of, nxt[1], *args(nxt[1]))] = nxt
+            nxt = next(todo, NONE)
+        if not running:
+            return
+        for f in wait(running, return_when=FIRST_COMPLETED).done:
+            yield *running.pop(f), f.result()
+
+
+def _count(refused: list, best: tuple) -> dict:
+    """{reason: how many of the refusals [(score, used, reason)] don't come after a design whose order_of() is `best`}."""
     why = {}
-    for s, r in refused:
-        if s <= limit:
+    for s, used, r in refused:
+        if (round(s, 9), used - 1e-9) <= best:
             why[r] = why.get(r, 0) + 1
     return dict(sorted(why.items()))
 
 
-def _tied(ranked: list) -> list:
-    return [e for e in ranked if round(e["score"], 9) == round(ranked[0]["score"], 9)]
-
-
-# ------------------------------------------------------------------ the search
 def search(target, workload: dict, board, budget: dict, space: dict = None, objective: str = OBJECTIVE, workers: int = None,
            log=lambda *a: None) -> dict:
-    """{"ranking": the best design, and behind it any with the same score (rank()), "counts",
-    "excluded": {status: {why: count}}, "arrays": the best design of each array size}. Empty ranking: nothing can be
+    """{"ranking": the best design, and behind it any that is as good and uses as much (rank()), "counts",
+    "excluded": {status: {why: count}}, "arrays": the best design of each of the best array sizes, best first}. Empty ranking: nothing can be
     chosen. `workers` changes the time it takes, never the result."""
     space = space or target_params(target, workload)
-    if not (hasattr(target, "structures") and hasattr(target, "grid")):
+    if not all(hasattr(target, n) for n in ("families", "least_of_size", "least", "grid")):
         out = explore(target, workload, board, budget, space, objective)
-        out["ranking"] = _tied(out["ranking"])
-        return dict(out, arrays=[])
+        return {**out, "ranking": out["ranking"] and _tied(out["ranking"]), "arrays": []}
     workers = workers or default_workers()
     ctx = multiprocessing.get_context("fork")
-    best = ctx.Value("d", float("inf"))
-    shared = dict(target=target, workload=workload, board=board, budget=budget, objective=objective)
+    limit = ctx.Array("d", NONE)
+    shared = dict(target=target, workload=workload, board=board, budget=budget, objective=objective, space=space)
     sizes = (target.arrays(space, workload) if hasattr(target, "arrays") else
              [dict(zip(target.ARRAY, v)) for v in itertools.product(*(space[n] for n in target.ARRAY))])
+    def name(size): return tuple(size.values())
+    known, scouts = {}, []             # of array sizes the order_of() of a design that can be built; the tasks that look for one
 
-    def size_of(q):
-        return tuple(q[n] for n in target.ARRAY)
+    def note(size, order, report=False):
+        """Keeps a design of an array size, and for the report lowers the limit to the best ones of the best sizes: what comes after them is of no interest."""
+        known[name(size)] = min(order, known.get(name(size), NONE))
+        if report:
+            best = sorted(list(known.values()))[RUNNER_UPS:]
+            limit[:] = best[0][0] if best else NEVER, NEVER
 
-    with mapper_settings(), ProcessPoolExecutor(workers, ctx, _start, (shared, best)) as pool:
-        # ---- 1. the best score of every structure
-        parts = list(pool.map(_scan, [{**space, **{n: [v] for n, v in s.items()}} for s in sizes]))
-        structures = [x for part in parts for x in part["structures"]]
-        structures.sort(key=lambda x: x[0])                 # stable: equal scores keep the space's order
-        counts = {"points": sum(x["points"] for x in parts), "structures": sum(values is None for _, _, values in structures),
-                  "structures with less memory": sum(len(values or ()) for _, _, values in structures)}
-        excluded = {"over budget": sum(x["over budget"] for x in parts)}
-        log(f"  {counts['points']:,} legal points in {counts['structures']:,} structures, and those of {counts['structures with less memory']:,} that save memory")
-        # ---- 2. best structures first, until the next one is worse than the best design. One design of each comes first: a
-        # good one is then known from the start, and far fewer are built. It changes the time only
-        list(pool.map(_probe, structures[:PROBES], itertools.repeat(space), chunksize=8))
-        found, refused, running, todo = [], {}, {}, iter(structures)
-        nxt = next(todo, None)
-        while nxt is not None or running:
-            while nxt is not None and len(running) < 2 * workers and nxt[0] <= best.value * SLACK:
-                running[pool.submit(_refine, nxt, space)] = size_of(nxt[1])
-                nxt = next(todo, None)
-            if not running:
-                break
-            for f in wait(running, return_when=FIRST_COMPLETED).done:
-                r, size = f.result(), running.pop(f)
-                found += r["found"]
-                refused.setdefault(size, []).extend(r["refused"])
-        ranking = _tied(rank(found))
-        limit = ranking[0]["score"] if ranking else float("inf")
-        excluded["refused with a better score"] = _count([x for r in refused.values() for x in r], limit)
-        # ---- 3. the best design of the other array sizes, for the report
-        by_size = {}
-        for x in structures:
-            by_size.setdefault(size_of(x[1]), []).append(x)
-        near = {}                                           # the chosen size: pass 2 found its best
-        for e in sorted(ranking, key=lambda e: (e["score"], e["key"])):
-            size = size_of(e["params"])
-            near.setdefault(size, {"best": e, "refused": refused.get(size, []), "settled": True})
-        far = [s for s in by_size if s not in near][:RUNNER_UPS] if ranking else []
-        near.update(zip(far, pool.map(_best_of, [by_size[s] for s in far], itertools.repeat(space))))
-        arrays = [{"array": dict(zip(target.ARRAY, s)), "best": r["best"], "settled": r["settled"],
-                   "refused": _count(r["refused"], r["best"]["score"] if r["best"] else float("inf"))} for s, r in near.items()]
-    return {"ranking": ranking, "counts": counts, "excluded": excluded, "arrays": arrays}
+    def scout(sizes, report):
+        for _, size in sizes:
+            scouts.append(pool.submit(_scout, size, not report))
+            scouts[-1].add_done_callback(lambda f, size=size: f.exception() or f.result() == NONE or note(size, f.result(), report))
+    with mapper_settings(), ProcessPoolExecutor(workers, ctx, _start, (shared, limit)) as pool:
+        bounds = pool.map(_outlook, sizes, chunksize=-(-len(sizes) // (16 * workers)) or 1)
+        todo = sorted(zip(bounds, sizes), key=lambda x: x[0])              # stable: what is equal keeps the space's order
+        # ---- 1. the best design
+        scout(todo[::-(-len(todo) // SCOUTS[0]) or 1], False)
+        first = list(_in_turn(pool, workers, todo, limit))
+        wait(scouts)
+        found, refused = ([x for *_, r in first for x in r[k]] for k in ("best", "refused"))
+        ranking = _tied(found) if found else []
+        chosen = order_of(ranking[0]) if ranking else NONE
+        near = [r["structures"] for bound, _, r in first if bound <= chosen[0]]         # which others were searched depends on the workers
+        counts = {"array sizes": len(sizes), "array sizes searched": len(near), "structures searched": sum(near)}
+        log(f"  {len(sizes):,} array sizes. By their bounds the best design is in one of {len(near):,}, which have {sum(near):,} structures")
+        # ---- 2. the best design of each of the best sizes, for the report
+        arrays, unsure = [(r, size) for _, size, r in first if r["best"] and order_of(r["best"][0]) == chosen], []
+        if ranking:
+            limit[:] = NONE
+            for _, size, r in first:
+                if r["best"]:
+                    note(size, order_of(r["best"][0]), True)
+            shown = {name(size): r["least"] for _, size, r in first}
+            todo = sorted(((shown.get(name(size), bound), size) for bound, size in todo if all(size != x for _, x in arrays)), key=lambda x: x[0])
+            scout([x for x in todo[:SCOUTS[1]] if name(x[1]) not in known and x[0] < NEVER], True)
+            for _, size, r in _in_turn(pool, workers, todo, limit, lambda size: (chosen, name(size) in known)):
+                if r["best"]:
+                    arrays.append((r, size))
+                    note(size, order_of(r["best"][0]), True)
+                elif not r["settled"]:
+                    unsure.append((r, size))
+        for f in scouts:
+            f.result()                 # an error of a target is never lost
+    arrays = sorted(arrays, key=lambda a: (*order_of(a[0]["best"][0]), a[0]["best"][0]["key"]))[:1 + RUNNER_UPS]
+    last = arrays[-1][0]["best"][0]["score"] if len(arrays) > RUNNER_UPS else NEVER             # a size that may have a design before it is shown without one
+    return {"ranking": ranking, "counts": counts, "excluded": {"refused": _count(refused, chosen)},
+            "arrays": [{"array": size, "best": r["best"][0], "settled": r["settled"], "refused": _count(r["refused"], order_of(r["best"][0]))} for r, size in arrays]
+            + [{"array": size, "best": None, "settled": False, "refused": _count(r["refused"], NONE)} for r, size in unsure if r["least"] <= last]}

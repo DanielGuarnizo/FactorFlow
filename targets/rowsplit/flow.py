@@ -29,6 +29,7 @@ FUSED_GROUP, FUSED_DRAIN = 1, 3         # pairs: a fused group's seven levels ta
 ONE_STATE_AHEAD = 10                    # positions that a grp or a drain of one state still writes after a FIFO behind it says that it is full: its levels and two
 ONE_STATE_LEAD = 2                      # words the afeed marks before the first one: those that its registers hold when it starts
 FEED_AHEAD = 5                          # positions that an afeed of one state still writes after a FIFO says that it is full: the levels of its memory and two
+ROWS_AHEAD = 10                         # cycles after a pass begins in which one with its rows in banks (src/generator/rows_feeder.py) knows where the next begins
 
 
 def tree_depth(n: int) -> int:

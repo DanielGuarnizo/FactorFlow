@@ -188,6 +188,9 @@ instead as `level.read_channels`, a list of dicts:
                      Absent: the buffer is unbounded (the channel never waits).
     extra_words      words that the hardware reads through this channel besides those
                      the mapping counts, in all (a total, like `rounds`).
+    after_last       cycles that the consumer still works once it has the last words of a
+                     channel that doesn't stall it, in all (a total, like `rounds`): it
+                     takes a step's words before it starts the step.
 
 Each channel takes words/bandwidth cycles plus rounds * extra_latency, with
 rounds = words/(words_per_txn*ports) unless stated; the level's read latency is
@@ -206,7 +209,7 @@ def readChannelsLatency(level, channels : list[dict], scaling : float, cc_per_al
         if ch.get("stalls_consumer", False):
             transfer = max(transfer, cc_per_all_tiles)
         rounds = ch["rounds"]/scaling if ch.get("rounds") is not None else words/(ch["words_per_txn"]*ch["ports"])
-        total = transfer + rounds*ch.get("extra_latency", 0)
+        total = transfer + rounds*ch.get("extra_latency", 0) + ch.get("after_last", 0)/scaling
         if ch.get("stalls_consumer", False):
             stall = max(stall, total - cc_per_all_tiles)
         own.append((ch, words, total))
@@ -214,7 +217,7 @@ def readChannelsLatency(level, channels : list[dict], scaling : float, cc_per_al
     for ch, words, total in own:
         if not ch.get("stalls_consumer", False) and ch.get("buffer_words") is not None and words > 0:
             # bounded run-ahead: the buffer fills during the stall, then the channel waits
-            prefetch = total*min(1.0, ch["buffer_words"]/words)
+            prefetch = (total - ch.get("after_last", 0)/scaling)*min(1.0, ch["buffer_words"]/words)
             total += max(0.0, stall - prefetch)
         latency = max(latency, total)
         cycles[ch.get("name", "+".join(ch["operands"]))] = total*level.temporal_iterations

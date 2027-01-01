@@ -67,7 +67,7 @@ def layer_text(wl: dict) -> str:
 # ------------------------------------------------------------------ the choice
 def why_nothing(target, wl: dict, board, budget: dict, result: dict, space: dict) -> str:
     """Why the search found no design, in one sentence."""
-    if result["counts"]["points"]:
+    if result["counts"].get("structures searched") or result["counts"].get("points"):
         ex = {k: v for k, v in result["excluded"].items() if v}
         return f"no design of the {target.NAME} family can be built within the budget {budget}: {json.dumps(ex)}"
     sample = itertools.islice(itertools.product(*space.values()), 5_000)
@@ -117,9 +117,10 @@ def choose(cfg: dict, out: str, *, target: str = None, objective: str = OBJECTIV
             "request": {"workload": {k: v for k, v in wl.items() if k in CONV_DIMS or v != 1},
                         "precision": cfg["precision"], "board": cfg["board"]},
             "objective": objective, "budget": won["budget"],
-            "searched": {"legal_points": won["counts"]["points"]}}
+            "searched": won["counts"]}
     os.makedirs(out, exist_ok=True)
     rule = small = None
+    least = t.no_mapping_beats(wl, board) if prov["kind"] == "choice" and hasattr(t, "no_mapping_beats") else None
     if hasattr(t, "spec"):
         write_json(os.path.join(out, "ff_arch.json"), {**t.spec(p, wl, board, best["record"]), "provenance": prov})
         if hasattr(t, "check_layer"):
@@ -129,12 +130,12 @@ def choose(cfg: dict, out: str, *, target: str = None, objective: str = OBJECTIV
                        {**t.spec(p, small, board, chosen_for=wl), "provenance": {**prov, "check": {"of": layer_text(wl), "rule": rule}}})
     write_json(os.path.join(out, "search.json"),
                {**prov, "space": won["space"], "counts": won["counts"], "excluded": won["excluded"],
-                "chosen": row(best),
+                "chosen": {**row(best), **energy(best, board)}, **({"no_mapping_beats": least} if least else {}),
                 "best_of_each_array": [{"array": a["array"], "best": a["best"] and row(a["best"]), "settled": a["settled"],
                                         "refused": a["refused"]}
                                        for a in won["arrays"]]})
     with open(os.path.join(out, "SUMMARY.txt"), "w") as f:
-        f.write(summary(cfg, prov, won, best, small, rule))
+        f.write(summary(cfg, prov, won, best, small, rule, least))
     return best
 
 
@@ -144,6 +145,11 @@ def row(e: dict) -> dict:
             "clock_mhz": e["clock_mhz"], "share": round(e["share"], 6), "binding_resource": e["binding_resource"],
             "time_x_share": round(e["time_ms"] * e["share"], 6), "resources": e["resources"],
             "params": e["params"]}
+
+
+def energy(e: dict, board) -> dict:
+    """{watts, energy_mj} of the whole card during a run, if the board's power was measured. It is reported, and nothing is chosen by it."""
+    return {"watts": round(board.watts(e["resources"]), 1), "energy_mj": round(board.watts(e["resources"]) * e["time_ms"], 3)} if getattr(board, "watts", None) else {}
 
 
 def write_json(path: str, obj) -> None:
@@ -168,7 +174,7 @@ def design_row(name: str, e: dict) -> list:
 HEAD = ["", "time [ms]", "share", "time / free", "MHz", "LUT", "registers", "BRAM", "DSP", "channels", "core mA"]
 
 
-def summary(cfg: dict, prov: dict, won: dict, best: dict, small, rule) -> str:
+def summary(cfg: dict, prov: dict, won: dict, best: dict, small, rule, least: dict = None) -> str:
     """The choice in words (SUMMARY.txt)."""
     t, board = won["target"], won["board"]
     wl, p, need = cfg["workload"], best["params"], best["resources"]
@@ -184,7 +190,9 @@ def summary(cfg: dict, prov: dict, won: dict, best: dict, small, rule) -> str:
         out += [f"  {k.ljust(max(len(x) for x, _ in d))}  {v}" for k, v in d]
     out += ["", "Predicted time",
             f"  {best['time_ms']:.4f} ms = {best['cycles']:,.0f} cycles at {best['clock_mhz']:g} MHz "
-            f"({best['latency_cycles']:,.0f} of the mapping + {best['fixed_cycles']:,.0f} outside it)", "",
+            f"({best['latency_cycles']:,.0f} of the mapping + {best['fixed_cycles']:,.0f} outside it)",
+            *(f"  {e['energy_mj']:.1f} mJ, the energy of the whole card, which draws {e['watts']:.0f} W during the run (reported only: nothing is chosen by it)"
+              for e in [energy(best, board)] if e), "",
             "Predicted resources (whole device, the vendor's shell included; usable: what a design can use of the board)"]
     out += table(["", "design", "shell", "usable", "share"],
                  [[NAMES.get(r, r), *((f"{need[r]:,}", f"{shell.get(r, 0):,}", f"{device[r]:,.0f}") if r in need else ("", "", "")),
@@ -192,17 +200,20 @@ def summary(cfg: dict, prov: dict, won: dict, best: dict, small, rule) -> str:
                   for r, s in best["shares"].items()])
     # ---- why it won
     c = won["counts"]
-    many = "more than " * bool(c.get("structures with less memory")) + f"{c['points']:,}"
+    many = f"the designs of {c['array sizes']:,} array sizes" if "array sizes" in c else f"{c['points']:,} designs"
     out += ["", "Why this design"]
     if prov["objective"] == OBJECTIVE:
         out += ["  The objective is the smallest time / free part of the board, that is the largest speed x free board: the whole time,",
                 "  the host's start included, and what the whole design, the shell included, leaves of the board (1 - its share).",
-                f"  Of {many} designs that can be generated, this one has the smallest."]
+                f"  Of {many}, all that can be generated, this one has the smallest."]
     else:
-        out += [f"  The objective is {prov['objective']}: the smallest of {many} designs that can be generated."]
+        out += [f"  The objective is {prov['objective']}: the smallest of {many}, all that can be generated."]
     out += table(HEAD, [design_row("chosen: " + best["key"], best)])
+    if least:
+        out += [f"  It is {best['score'] / least['score'] - 1:.1%} above {least['score']:.4f} ({least['time_ms']:.4f} ms with {least['share']:.1%} of the board), which no mapping of this layer can beat with these PEs,",
+                "  in any order and any tiles, also if what brings them their numbers cost nothing. So the mappings that can't be generated yet could win no more than that."]
     if won["arrays"]:
-        out += ["", "The smallest time / free board of each array size (best sizes first)"]
+        out += ["", "The smallest time / free board of the best array sizes"]
         some = [a for a in won["arrays"] if a["best"]]
         out += table(HEAD, [design_row(a["best"]["key"], a["best"]) for a in sorted(some, key=lambda a: a["best"]["score"])])
         for a in won["arrays"]:
